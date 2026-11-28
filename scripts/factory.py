@@ -374,18 +374,25 @@ def read_events(fdir):
 
 def build_agents(evs):
     agents, by_tool, pending = {}, {}, []
+    ctx = {"phase": "spec", "round": 0, "after_verdict": False}
     for e in evs:
         t = e["type"]
+        if t == "phase" and e.get("status") in ("start", "back"):
+            ctx = {"phase": e.get("phase") or ctx["phase"], "round": ctx["round"], "after_verdict": False}
+        elif t == "round" and e.get("status") == "start":
+            ctx = {"phase": "review", "round": int(e.get("n") or 0), "after_verdict": False}
+        elif t == "verdict":
+            ctx = {**ctx, "after_verdict": True}
         if t == "agent_launch":
             a = {"id": None, "role": e.get("role") or "", "type": e.get("agent_type"), "status": "running",
-                 "started": e["ts"], "ended": None, "report": None, "transcript": None}
+                 "started": e["ts"], "ended": None, "report": None, "transcript": None, "ctx": dict(ctx)}
             by_tool[e.get("tool_use_id")] = a
             pending.append(a)
         elif t == "agent_start":
             a = next((x for x in pending if x["id"] is None and x["type"] == e.get("agent_type")), None)
             if a is None:
                 a = {"id": None, "role": e.get("agent_type"), "type": e.get("agent_type"), "status": "running",
-                     "started": e["ts"], "ended": None, "report": None, "transcript": None}
+                     "started": e["ts"], "ended": None, "report": None, "transcript": None, "ctx": dict(ctx)}
             a["id"] = e.get("agent_id")
             agents[a["id"]] = a
         elif t == "agent_link":
@@ -404,7 +411,7 @@ def build_agents(evs):
             a = agents.get(e.get("agent_id"))
             if a is None:
                 a = {"id": e.get("agent_id"), "role": e.get("agent_type"), "type": e.get("agent_type"),
-                     "started": None}
+                     "started": None, "ctx": dict(ctx)}
                 agents[a["id"]] = a
             a.update(status="done", ended=e["ts"], report=e.get("report"), transcript=e.get("transcript"))
     seen, out = set(), []
@@ -414,6 +421,152 @@ def build_agents(evs):
         seen.add(id(a))
         out.append(a)
     return out
+
+
+# ---------------------------------------------------------------- graph
+
+def _short(a):
+    r = a.get("role") or a.get("type") or "agent"
+    r = re.sub(r"^(review r\d+|design critique|design|spec|plan|learn):\s*", "", r)
+    return r
+
+
+def build_graph(phases, agents, slices, rounds, evs, st):
+    """Columns of nodes (left → right) and the edges between them: who hands what to whom."""
+    pstat = {p["id"]: p["status"] for p in phases}
+    cols, edges = [], []
+
+    lane = {"id": "plan", "label": "Spec · Design · Plan"}
+
+    def col(cid, label):
+        c = {"id": cid, "label": label, "nodes": [], "lane": lane["id"], "lane_label": lane["label"]}
+        cols.append(c)
+        return c
+
+    def node(c, nid, label, kind, status, agent=None, sub=None):
+        n = {"id": nid, "label": label, "kind": kind, "status": status, "sub": sub}
+        if agent:
+            n.update(type=agent.get("type"), role=agent.get("role"), report=agent.get("report"),
+                     transcript=agent.get("transcript"), started=agent.get("started"), ended=agent.get("ended"))
+        c["nodes"].append(n)
+        return nid
+
+    def link(srcs, dsts, label=None):
+        if not srcs or not dsts:
+            return
+        for a in ([srcs] if isinstance(srcs, str) else srcs):
+            for b in ([dsts] if isinstance(dsts, str) else dsts):
+                if a and b:
+                    edges.append({"from": a, "to": b, "label": label})
+
+    def ag_status(a):
+        return "running" if a["status"] == "running" else "done"
+
+    def gate_status(ph):
+        s = pstat.get(ph)
+        return {"done": "approved", "waiting": "waiting", "active": "active"}.get(s, "pending")
+
+    by_phase = {}
+    for i, a in enumerate(agents):
+        a["_i"] = i
+        by_phase.setdefault((a.get("ctx") or {}).get("phase", "spec"), []).append(a)
+    prev = None  # node ids feeding the next stage
+
+    # spec / design / plan
+    for ph, out in (("spec", "spec.md"), ("design", "design.md"), ("plan", "plan.md")):
+        if pstat.get(ph) == "pending" and not by_phase.get(ph):
+            continue
+        ags = by_phase.get(ph, [])
+        crit = [a for a in ags if ph == "design" and "reviewer" in (a.get("type") or "")]
+        inv = [a for a in ags if a not in crit]
+        cur = prev
+        if inv:
+            c = col(f"{ph}-work", f"{ph} · research")
+            ids = [node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a) for a in inv]
+            link(cur, ids, "context")
+            cur = ids
+        if crit:
+            c = col(f"{ph}-crit", "design · critique")
+            ids = [node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a) for a in crit]
+            link(cur, ids, "draft design")
+            cur = ids
+        c = col(f"{ph}-gate", f"{ph} · gate")
+        g = node(c, f"gate-{ph}", "You", "gate", gate_status(ph), sub=f"approve {out}")
+        link(cur, g, "findings" if inv or crit else None)
+        prev = [g]
+
+    # build: a chain, with pending slices from the plan
+    b_ags = by_phase.get("build", [])
+    if b_ags or pstat.get("build") != "pending":
+        lane.update(id="build", label=f"Build · {sum(1 for x in slices if x['status'] == 'done')}/{len(slices)} slices")
+        chain = []
+        used = set()
+        for k, a in enumerate(b_ags):
+            c = col(f"build-{k}", "tests" if "test-writer" in (a.get("type") or "") else "implementer")
+            nid = node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a)
+            chain.append((nid, a))
+            m = re.search(r"slice\s+(\S+?):", a.get("role") or "")
+            if m:
+                used.add(m.group(1))
+        for sl in slices:
+            if sl["id"] not in used and sl["status"] != "done":
+                c = col(f"build-p{sl['id']}", "next")
+                chain.append((node(c, f"slice-{sl['id']}", f"slice {sl['id']}: {sl['name'].lower()}", "agent", "pending",
+                                   sub="next"), None))
+        for i, (nid, a) in enumerate(chain):
+            if i == 0:
+                link(prev, nid, "plan.md")
+            else:
+                pa = chain[i - 1][1]
+                lab = "contracts" if a and "test-writer" in (a.get("type") or "") else \
+                    "acceptance tests" if pa and "test-writer" in (pa.get("type") or "") else "notes"
+                link(chain[i - 1][0], nid, lab)
+        if chain:
+            prev = [chain[-1][0]]
+
+    # review rounds: reviewers fan out, approver fans in, fixer feeds the next round
+    r_ags = by_phase.get("review", [])
+    n_max = max([r["n"] for r in rounds] + [(a.get("ctx") or {}).get("round", 0) for a in r_ags] + [0])
+    verdicts = {r["n"]: r.get("decision") for r in rounds}
+    for n in range(1, n_max + 1):
+        ra = [a for a in r_ags if (a.get("ctx") or {}).get("round") == n]
+        revs = [a for a in ra if "approver" not in (a.get("type") or "") and "implementer" not in (a.get("type") or "")
+                and not a["ctx"].get("after_verdict")]
+        appr = [a for a in ra if "approver" in (a.get("type") or "")]
+        fix = [a for a in ra if "implementer" in (a.get("type") or "")]
+        lane.update(id=f"r{n}", label=f"Review round {n}" + (f" · {verdicts[n]}" if verdicts.get(n) else ""))
+        c = col(f"r{n}-rev", "reviewers")
+        ids = [node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a) for a in revs]
+        link(prev, ids, "diff" if n == 1 else "fixes")
+        c2 = col(f"r{n}-dec", "decision")
+        if appr:
+            aid = node(c2, f"a{appr[-1]['_i']}", "approver", "agent", ag_status(appr[-1]), appr[-1],
+                       sub=verdicts.get(n))
+        else:
+            aid = node(c2, f"appr-{n}", "approver", "agent", "pending", sub="next")
+        link(ids, aid, "findings")
+        prev = [aid]
+        v = verdicts.get(n)
+        if v == "ESCALATE":
+            hid = node(c2, f"esc-{n}", "You", "gate", "waiting", sub="escalation")
+            link(aid, hid, "questions")
+        for f in fix:
+            c3 = col(f"r{n}-fix", "fix")
+            fid = node(c3, f"a{f['_i']}", "fixer", "agent", ag_status(f), f, sub="implementer")
+            link(aid, fid, "fix brief")
+            prev = [fid]
+
+    # learn
+    if pstat.get("learn") in ("active", "waiting", "done") or any(v == "DONE" for v in verdicts.values()):
+        lane.update(id="learn", label="Learn")
+        c = col("learn", "Learn")
+        ids = [node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a) for a in by_phase.get("learn", [])]
+        g = node(c, "gate-learn", "You", "gate", gate_status("learn"), sub="promote learnings")
+        link(prev, ids or g, "verdicts + inbox")
+        link(ids, g, "candidates")
+    for a in agents:
+        a.pop("_i", None)
+    return {"columns": [c for c in cols if c["nodes"]], "edges": edges}
 
 
 def cmd_snapshot(args):
@@ -483,6 +636,7 @@ def cmd_snapshot(args):
         "feature": str(fdir), "state": st, "phases": phases, "slices": slices,
         "slices_done": len(done_slices), "rounds": rounds,
         "max_rounds": int(st.get("max_rounds") or 10), "agents": agents[-60:], "running": len(running),
+        "graph": build_graph(phases, agents, slices, rounds, evs, st),
         "session": session, "next": nxt, "artifacts": artifacts, "events": evs[-80:],
     }))
 

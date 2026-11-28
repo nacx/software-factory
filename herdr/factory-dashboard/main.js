@@ -3,7 +3,7 @@
 // Data comes from `factory.py snapshot` (state.md, plan.md, review rounds, events.jsonl written by
 // the factory skills and its Claude Code hooks). Left: the run. Right: the selected artifact/report.
 
-import { View, div } from "gpui-kit";
+import { View, div, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { exec, readTextFile, props, theme, run, agents, checking } from "herdr";
 
@@ -34,7 +34,8 @@ export default class FactoryDashboard extends View {
     this.error = null;
     this.sel = null;          // { title, path, text }
     this.open = new Set();    // expanded review rounds
-    this.tab = "run";         // run | agents | timeline
+    this.tab = props()?.view ?? "run"; // run | graph | agents | timeline
+    this.focus = null;        // selected graph node id
     this.load(cx);
     if (checking()) return;
     cx.timer.every(2000, (cx) => this.load(cx));
@@ -242,6 +243,156 @@ export default class FactoryDashboard extends View {
       }));
   }
 
+
+  // ---------------------------------------------------------------- graph
+  // Columns left → right in execution order; edges are the hand-offs between agents (and you).
+
+  graph(t, c) {
+    const g = this.snap.graph ?? { columns: [], edges: [] };
+    if (!g.columns.length) return this.card(t, "graph").child(div().text_size(12).text_color(t.muted).child("No agents yet."));
+    const CW = 168, GAP = 56, NH = 46, NG = 10, LH = 26, CH = 20, PAD = 16, LG = 34;
+    const pos = {};
+    const lanes = [];
+    for (const col of g.columns) {
+      let l = lanes[lanes.length - 1];
+      if (!l || l.id !== col.lane) lanes.push(l = { id: col.lane, label: col.lane_label, cols: [] });
+      l.label = col.lane_label;
+      l.cols.push(col);
+    }
+    let y = 0, W = 0;
+    const laneEls = [];
+    lanes.forEach((l, li) => {
+      const tallest = Math.max(...l.cols.map((col) => col.nodes.length));
+      const top = y + LH + CH;
+      l.y = y;
+      l.cols.forEach((col, ci) => {
+        const x = PAD + 14 + ci * (CW + GAP);
+        const y0 = top + ((tallest - col.nodes.length) * (NH + NG)) / 2;
+        col.nodes.forEach((n, ni) => { pos[n.id] = { x, y: y0 + ni * (NH + NG), lane: li, col: `${li}:${ci}`, n }; });
+        laneEls.push(div().absolute().left(x).top(y + LH).w(CW).text_size(10).text_color(alpha(t.dim, "cc")).truncate().child(col.label));
+        W = Math.max(W, x + CW + PAD);
+      });
+      l.h = LH + CH + tallest * (NH + NG);
+      y += l.h + LG;
+    });
+    const H = y;
+    lanes.forEach((l, li) => laneEls.unshift(
+      div().absolute().left(0).top(l.y).w(Math.max(W, 400)).h(l.h + 8).rounded(8).bg(li % 2 ? alpha(t.foreground, "08") : alpha(t.foreground, "04")).border(1).border_color(alpha(t.border, "88")),
+      div().absolute().left(PAD).top(l.y + 6).text_size(11).font_semibold()
+        .text_color(/FIX/.test(l.label) ? c.FIX : /DONE/.test(l.label) ? c.DONE : /ESCALATE/.test(l.label) ? c.ESCALATE : t.muted)
+        .child(l.label.toUpperCase())));
+    const sel = this.focus;
+    const near = new Set(sel ? g.edges.filter((e) => e.from === sel || e.to === sel).flatMap((e) => [e.from, e.to]) : []);
+    const statusCol = (st) => ({ done: c.done, running: c.active, pending: t.dim, waiting: c.waiting, approved: c.done, active: c.active }[st] ?? t.dim);
+
+    // Edges: one native path each.
+    const edgeEls = [];
+    const labels = new Map();
+    // Cross-lane fan-out (e.g. last slice → every reviewer) becomes one trunk into a bracket beside the column.
+    const colNodes = {};
+    for (const p of Object.values(pos)) (colNodes[p.col] ??= []).push(p);
+    const trunks = new Set(), brackets = new Map();
+    for (const e of g.edges) {
+      const a = pos[e.from], b = pos[e.to];
+      if (!a || !b) continue;
+      if (a.lane !== b.lane && colNodes[b.col].length > 1) {
+        const k = `${e.from}>${b.col}`;
+        const hotB = sel && (e.from === sel || e.to === sel);
+        const br = brackets.get(b.col) ?? { hot: false, live: false };
+        br.hot ||= hotB; br.live ||= b.n.status === "running";
+        brackets.set(b.col, br);
+        if (trunks.has(k)) continue;
+        trunks.add(k);
+        const first = colNodes[b.col].reduce((m, p) => (p.y < m.y ? p : m));
+        const x1 = a.x + CW / 2, y1 = a.y + NH, x2 = first.x - 12, y2 = first.y - 6;
+        const color = hotB ? t.accent : alpha(t.muted, sel ? "44" : "99");
+        edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(
+          PathBuilder.stroke(hotB ? 2 : 1.2).move_to(x1, y1).cubic_bezier_to(x2, y2, x1, y1 + 50, x2, y2 - 50).build(), color)));
+        continue;
+      }
+      const hot = sel && (e.from === sel || e.to === sel);
+      const live = b.n.status === "running" || b.n.status === "waiting";
+      const pending = b.n.status === "pending";
+      const color = hot ? t.accent : live ? c.active : pending ? alpha(t.dim, "99") : alpha(t.muted, sel ? "44" : "99");
+      let pb = PathBuilder.stroke(hot || live ? 2 : 1.2);
+      if (pending) pb = pb.dash_array([4, 4]);
+      let ax, ay, dir;
+      if (a.lane !== b.lane) {
+        // Drop from one lane into the next: bottom of the source to the top of the target.
+        const x1 = a.x + CW / 2, y1 = a.y + NH, x2 = b.x + CW / 2, y2 = b.y;
+        pb = pb.move_to(x1, y1).cubic_bezier_to(x2, y2, x1, y1 + 60, x2, y2 - 60);
+        [ax, ay, dir] = [x2, y2, "down"];
+      } else {
+        const x1 = a.x + CW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2, mx = (x1 + x2) / 2;
+        pb = pb.move_to(x1, y1).cubic_bezier_to(x2, y2, mx, y1, mx, y2);
+        [ax, ay, dir] = [x2, y2, "right"];
+        const key = `${a.col}>${b.col}>${e.label ?? ""}`;
+        if (e.label && !labels.has(key)) labels.set(key, { x: mx, y: (y1 + y2) / 2, text: e.label, hot });
+      }
+      edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(pb.build(), color)));
+      const head = dir === "down" ? [[ax, ay], [ax - 4, ay - 7], [ax + 4, ay - 7]] : [[ax, ay], [ax - 7, ay - 4], [ax - 7, ay + 4]];
+      edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(
+        PathBuilder.fill().add_polygon(head, true).build(), color)));
+    }
+
+    for (const [cid, br] of brackets) {
+      const ps = colNodes[cid], x = ps[0].x - 12;
+      const ys = ps.map((p) => p.y + NH / 2), top = Math.min(...ys), bot = Math.max(...ys);
+      const color = br.hot ? t.accent : br.live ? c.active : alpha(t.muted, sel ? "44" : "99");
+      let pb = PathBuilder.stroke(br.hot ? 2 : 1.2).move_to(x, top - NH / 2 - 6).line_to(x, bot);
+      for (const y of ys) pb = pb.move_to(x, y).line_to(x + 10, y);
+      edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(pb.build(), color)));
+    }
+
+    const nodeEl = (p) => {
+      const n = p.n, col = statusCol(n.status), isSel = sel === n.id, dim = sel && !near.has(n.id) && !isSel;
+      const gate = n.kind === "gate";
+      const typ = (n.type ?? "").replace(/^factory:/, "");
+      const time = n.status === "running" ? ago(n.started) : dur(n.started, n.ended);
+      return v_flex().id(`gn-${n.id}`).absolute().left(p.x).top(p.y).w(CW).h(NH).px(10).justify_center().gap(2)
+        .rounded(gate ? 23 : 8).bg(t.chrome).bg(n.status === "pending" ? t.chrome : Background.linear_gradient(90, alpha(col, isSel ? "40" : "26"), alpha(col, isSel ? "26" : "10")))
+        .border(isSel ? 2 : 1).border_color(isSel ? t.accent : col)
+        .when(dim, (el) => el.opacity(0.35))
+        .cursor_pointer().hover((x) => x.bg(alpha(col, "33")))
+        .tooltip([n.role || n.label, typ, time && `took ${time}`, n.report ? "click: report · again: transcript" : n.transcript ? "click: transcript" : null].filter(Boolean).join("\n"))
+        .on_click((_e, cx) => {
+          if (gate) { this.jump(); return; }
+          const again = this.focus === n.id;
+          this.focus = again && !n.report ? null : n.id;
+          if (n.report && !again) this.show(`${n.role || n.label} — report`, n.report, cx);
+          else if (n.transcript) this.showTranscript({ id: n.id, role: n.role, type: n.type, transcript: n.transcript }, cx);
+          cx.notify();
+        })
+        .child(h_flex().gap(6).items_center()
+          .child(n.status === "running" ? div().w(12).frames(SPIN, 90).text_color(col)
+            : div().w(12).text_size(11).text_color(col).child(n.status === "pending" ? "○" : gate ? (n.status === "waiting" ? "!" : "✓") : "✓"))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(n.status === "pending" ? t.muted : t.foreground).child(n.label)))
+        .child(div().pl(18).truncate().text_size(10.5).text_color(n.sub === "FIX" ? c.FIX : n.sub === "DONE" ? c.DONE : n.sub === "ESCALATE" ? c.ESCALATE : t.dim)
+          .child(n.sub ?? (gate ? "" : [typ, time].filter(Boolean).join(" · "))));
+    };
+
+    const labelEls = [...labels.values()].map((l, i) => div().id(`gl-${i}`).absolute().left(l.x - 45).top(l.y - 9).w(90)
+      .flex().justify_center().child(div().px(5).h(16).rounded(4).bg(t.chrome).border(1).border_color(l.hot ? t.accent : t.border)
+        .text_size(9.5).text_color(l.hot ? t.foreground : t.dim).flex().items_center().child(l.text)));
+
+    const legend = h_flex().gap(14).items_center().text_size(11).text_color(t.dim)
+      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(2).bg(c.done)).child("done"))
+      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(2).bg(c.active)).child("running"))
+      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(2).border(1).border_color(t.dim)).child("next"))
+      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(5).bg(c.waiting)).child("you"))
+      .child(div().flex_1())
+      .child(div().child(sel ? "click a node again for its transcript · click empty space to clear" : "click a node to highlight its hand-offs and open its report"));
+
+    return this.card(t, "graph")
+      .child(this.title(t, "Agent graph", `${Object.keys(pos).length} nodes · ${g.edges.length} hand-offs`))
+      .child(legend)
+      .child(div().id("graph-scroll").w_full().overflow_x_scrollbar()
+        .child(div().id("graph-canvas").relative().w(W).h(H).flex_none()
+          .on_click((_e, cx) => { if (this.focus) { this.focus = null; cx.notify(); } })
+          .children(laneEls).children(edgeEls).children(labelEls)
+          .children(Object.values(pos).map(nodeEl))));
+  }
+
   agentList(t, c) {
     const list = [...this.snap.agents].reverse();
     return this.card(t, "agents")
@@ -293,7 +444,7 @@ export default class FactoryDashboard extends View {
       .bg(this.tab === id ? t.hover : t.chrome).text_size(12)
       .text_color(this.tab === id ? t.foreground : t.muted)
       .on_click((_e, cx) => { this.tab = id; cx.notify(); }).child(label);
-    return h_flex().gap(4).child(tab("run", "Run")).child(tab("agents", "Agents")).child(tab("timeline", "Timeline"));
+    return h_flex().gap(4).child(tab("run", "Run")).child(tab("graph", "Graph")).child(tab("agents", "Agents")).child(tab("timeline", "Timeline"));
   }
 
   viewer(t) {
@@ -318,7 +469,8 @@ export default class FactoryDashboard extends View {
         .child(div().text_color(t.foreground).font_semibold().child("Software factory"))
         .child(div().text_color(this.error ? c.fail : t.dim).text_size(12).child(this.error ?? `Loading ${this.feature()}…`));
     }
-    const body = this.tab === "agents" ? [this.agentList(t, c)]
+    const body = this.tab === "graph" ? [this.graph(t, c)]
+      : this.tab === "agents" ? [this.agentList(t, c)]
       : this.tab === "timeline" ? [this.timeline(t)]
       : [this.pipeline(t, c), this.now(t, c), this.build(t, c), this.review(t, c)].filter(Boolean);
     const left = v_flex().id("left").flex_1().h_full().min_w(0).min_h(0)
