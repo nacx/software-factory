@@ -13,8 +13,14 @@ determines quality everywhere downstream. **Every claim must be backed by eviden
 
 ## 0. Resolve paths
 
-Run `bash ${CLAUDE_PLUGIN_ROOT}/scripts/factory-paths.sh` and keep `BRAIN`, `GLOBAL`,
-`MAIN_ROOT`, `EXCLUDE_FILE`. Analyze the code at `MAIN_ROOT`.
+Run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/factory.py paths` and keep `BRAIN`, `GLOBAL`,
+`MAIN_ROOT`, `EXCLUDE_FILE`. Analyze the code at `MAIN_ROOT`, never in a worktree: the brain describes
+the default branch.
+
+**Preflight**: run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/factory.py preflight` and handle the result as
+`${CLAUDE_PLUGIN_ROOT}/reference/protocol.md` → Preflight describes (offer a fast-forward when only behind;
+otherwise ask the user to fix it or explicitly proceed). The brain must describe the up-to-date default
+branch, not a feature branch or local edits.
 
 - If `BRAIN/project.md` exists → **refresh mode**: read the existing brain first, then only
   report and apply *differences*. Never drop human-confirmed content (marked `<!-- confirmed -->`)
@@ -29,7 +35,8 @@ Run `bash ${CLAUDE_PLUGIN_ROOT}/scripts/factory-paths.sh` and keep `BRAIN`, `GLO
 
 ## 2. Detect stacks and toolchain
 
-Look for `go.mod`, `Cargo.toml`, `*.tf`, `package.json` + `tsconfig.json`, and monorepo layouts
+Look for `go.mod`, `Cargo.toml`, `*.tf`, `package.json` + `tsconfig.json`, `*.proto` +
+`buf.yaml`/`buf.gen.yaml`/`buf.work.yaml` (the API stack), and monorepo layouts
 (multiple modules/packages). For each stack, find the **real** commands for build, lint, format,
 test (unit / integration / e2e), and code generation. Prefer, in this order:
 CI workflows (`.github/workflows/*`) → `Makefile`/`justfile`/`Taskfile` → `package.json` scripts → defaults.
@@ -52,6 +59,10 @@ return conclusions with `file:line` evidence and 1–3 **exemplar** files, not f
 3. **Conventions** — error handling, logging, config, context/cancellation, validation,
    naming, package layout, API style (REST/gRPC/GraphQL), persistence patterns, concurrency,
    frontend state/data-fetching/styling, Terraform module/variable/naming conventions.
+   If there are protos: package/versioning scheme, REST mapping (`google.api.http`), validation
+   (`buf.validate`/protovalidate), pagination/field-mask/error conventions, how generated code is
+   produced and consumed (buf generate, plugins, committed or not), breaking-change policy. Read
+   `${CLAUDE_PLUGIN_ROOT}/stacks/protobuf.md` for the full list.
 4. **Testing** — frameworks, test layout, table-driven style, mocks/fakes strategy, fixtures,
    integration/e2e setup, what a good test here looks like (exemplars).
 5. **Extension recipes** — find 2–3 recent, representative features (use `git log --stat` on
@@ -89,6 +100,7 @@ Fill the templates in this skill's `templates/` directory into `BRAIN/`:
 - Every rule cites evidence or exemplars. Mark user-confirmed rules with `<!-- confirmed -->`.
 - Put legacy patterns under "Do NOT imitate" with the canonical replacement.
 - Record the onboarding date and the `MAIN_ROOT` HEAD commit in `project.md` so refresh can diff from it.
+  If the user chose to proceed despite a preflight problem, record that too.
 
 Record significant architectural facts the user confirmed as ADRs in `BRAIN/decisions/`
 (`NNNN-title.md`: context, decision, consequences) only when they are real decisions,

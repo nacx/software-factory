@@ -19,6 +19,8 @@ seeing any code**, and a designer can't misread the scope. Read
 
 If a spec already exists (revision after a back-transition), start from it and the reason in `state.md`.
 
+Emit `phase phase=spec status=start` (see the protocol's Events).
+
 ## 2. Ground it in the code (lightly)
 
 Launch one `Explore` subagent (medium): "Which existing areas does <feature> touch? Is there any
@@ -76,6 +78,6 @@ numbered stably (never renumber; deprecate with ~~strikethrough~~), and free of 
 
 ## 6. Gate
 
-Follow the protocol's gate. Summary: goals, non-goals, number of ACs, notable decisions. On
+Follow the protocol's gate (emit `gate phase=spec status=waiting` first). Summary: goals, non-goals, number of ACs, notable decisions. On
 **Request changes**, revise and re-gate. On approval, set `gates.spec: approved` and
 `phase: design`.

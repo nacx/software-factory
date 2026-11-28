@@ -14,6 +14,8 @@ Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Inputs: `learnings-inbox.md`
 `review/round-*/verdict.md` and `review/summary.md`, `settled.md`, `implementation-notes.md`,
 `state.md` log, and the current brain files.
 
+Emit `phase phase=learn status=start`.
+
 ## 1. Mine the feature
 
 Besides the inbox, look for:

@@ -17,7 +17,7 @@ Every reviewer returns exactly this shape, so the approver can merge results.
 - <a missing or wrong brain rule this review exposed, or "none">
 ```
 
-`<R>` prefixes: ARCH, CONS, PRAC, SEC, INFRA, TEST, SPEC, UX, UI, and `SK-<skill>` for injected skills.
+`<R>` prefixes: ARCH, CONS, PRAC, SEC, INFRA, API, TEST, SPEC, UX, UI, and `SK-<skill>` for injected skills.
 
 ## Severity
 

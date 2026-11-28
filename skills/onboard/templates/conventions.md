@@ -18,6 +18,15 @@ Each rule: the rule, why (if known), and an exemplar to imitate.
 ### TypeScript / frontend
 ### Terraform
 
+### API / Protobuf
+- Package & versioning:
+- REST mapping (`google.api.http`):
+- Validation (protovalidate):
+- Pagination / field masks / errors:
+- Codegen (buf.gen.yaml, committed?):
+- Breaking-change policy (`buf breaking` against):
+- Exemplar service:
+
 ## Testing
 
 - Frameworks:

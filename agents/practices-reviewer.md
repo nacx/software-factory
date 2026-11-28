@@ -1,6 +1,6 @@
 ---
 name: practices-reviewer
-description: Software factory reviewer for correctness and language/stack best practices (Go, Rust, TypeScript, Terraform) using the plugin's stack-pack checklists and the project's conventions. Use with fresh context.
+description: Software factory reviewer for correctness and language/stack best practices (Go, Rust, TypeScript, Terraform, Protobuf) using the plugin's stack-pack checklists and the project's conventions. Use with fresh context.
 tools: Read, Grep, Glob, Bash
 ---
 

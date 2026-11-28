@@ -10,6 +10,9 @@ Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Load `state.md` (worktree `W
 and `plan.md`. This skill orchestrates; agents do the work. Keep your own context lean: read the
 reports, not the diffs.
 
+Emit `phase phase=build status=start`. This runs in the **worktree session** (cwd = `W`).
+Give every agent a `description` like `slice 2: write manifests` or `acceptance tests`.
+
 ## Sequence
 
 1. **Slice 0 (contracts)**: launch `factory:implementer` in slice mode for slice 0.
@@ -25,6 +28,8 @@ After each agent finishes:
 - Verify its claims cheaply: `git -C W log -1 --stat`, and re-run the slice's "done when" commands. If they
   aren't green, relaunch the implementer once with the failure output; if it's still red, escalate to the user.
 - Update `plan.md` → expected-failing tracker, and `state.md` (`slice`, log).
+- Emit `slice id=<id> status=done sha=<sha>` (and `status=start` before launching it; `failed` /
+  `deviation note="..."` when that happens).
 - Say one line to the user: `slice 2/5 ✓ <name> — <sha>, AC-2 green`.
 
 ## Deviations

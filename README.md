@@ -23,4 +23,14 @@ learnings across features.
 
 Inject extra review skills for a round: `/factory:review <slug> +code-review:medium`.
 
+## Herdr
+
+Inside Herdr the factory opens a live dashboard tab per feature, and opens the feature worktree as a
+nested space running the build session. Try the dashboard with mock data:
+
+```
+python3 scripts/demo.py /tmp/factory-demo   # prints the feature dir
+herdr-app do tab.new '{"mod":"factory-dashboard","name":"factory demo","props":{"feature":"<feature dir>","plugin":"'$PWD'"}}'
+```
+
 See [docs/DESIGN.md](docs/DESIGN.md) for the design and decision log.

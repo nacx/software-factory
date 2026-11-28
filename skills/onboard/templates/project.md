@@ -20,6 +20,7 @@
 | integration test | | |
 | e2e | | |
 | codegen | | |
+| api lint/breaking | `buf lint` / `buf breaking --against ...` | |
 
 ## Repo map
 
@@ -30,3 +31,8 @@
 
 - Review dimensions that apply: security, practices, consistency, architecture, <ux, ui if there is a frontend>
 - Coverage / testing expectations:
+
+## Factory settings
+
+- review.max_rounds: 10
+- review.extra_skills: []   # e.g. ["code-review:medium"]

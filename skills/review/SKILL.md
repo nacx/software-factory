@@ -14,6 +14,8 @@ as `base` the first time).
 reasoning, earlier findings, or what was fixed. Every round launches new agents (never `SendMessage`
 to a previous reviewer). The approver alone decides; you don't re-triage its verdict.
 
+Emit `phase phase=review status=start` on the first round.
+
 ## 1. Select reviewers
 
 Changed files: `git -C W diff --name-only B...HEAD` plus uncommitted changes (there should be none;
@@ -27,6 +29,7 @@ the build commits every slice).
 | `factory:security-reviewer` | always |
 | `factory:test-reviewer` | always |
 | `factory:spec-reviewer` | always |
+| `factory:api-reviewer` | the diff touches `*.proto`, `buf*.yaml`, OpenAPI specs, or API handler/transport code |
 | `factory:ux-reviewer` | the diff changes a user-facing surface: CLI commands/flags/output, API request/response or error shapes, UI |
 | `factory:ui-reviewer` | the diff touches frontend UI files |
 | `factory:infra-reviewer` | the diff touches `*.tf`, Helm charts, k8s manifests, Dockerfiles, CI workflows |
@@ -43,7 +46,8 @@ results to `FEATURE/review/round-N/checks.md` (command, exit code, the relevant 
 
 ## 3. Launch the reviewers in parallel
 
-Launch every selected reviewer in one message (`run_in_background` if available). Prompt each one with:
+Emit `round n=<N> status=start reviewers='[...]'`. Launch every selected reviewer in one message
+(`run_in_background` if available), each with `description: "review r<N>: <reviewer>"`. Prompt each one with:
 
 ```
 Worktree: <W>   Diff range: <B or prev-round-sha>..HEAD   Round: N
@@ -60,7 +64,8 @@ Save each report verbatim to `FEATURE/review/round-N/<reviewer>.md`.
 
 Launch `factory:approver` with the round's directory, previous verdicts, the spec, `settled.md`,
 `implementation-notes.md`, the worktree, the diff range, `max_rounds` (from `project.md` → `review.max_rounds`, default **10**)
-and N. Save its output to `review/round-N/verdict.md`, and append the learnings candidates to `learnings-inbox.md`.
+and N. Save its output to `review/round-N/verdict.md` (first line `# Round N verdict: <DECISION>`; the dashboard
+parses it), emit `verdict n=<N> decision=<DECISION>`, and append the learnings candidates to `learnings-inbox.md`.
 Update `state.md` (`review_round`, log).
 
 ## 5. Act on the verdict

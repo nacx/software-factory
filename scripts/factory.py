@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Software factory helper (stdlib only).
+
+  paths [brain|global|all]             storage locations (brain is shared by all worktrees)
+  preflight [--ff]                     main checkout: on default branch, clean, up to date with origin
+  event <slug> <type> [k=v ...]        append an event to the feature's events.jsonl
+  session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
+  feature-for-cwd                      print the slug whose worktree is the current worktree
+  hook                                 Claude Code hook entrypoint (JSON on stdin)
+  snapshot <slug|feature_dir>          JSON view of a feature for the dashboard
+  transcript <jsonl> <out.md>          render a subagent transcript as markdown
+  herdr detect | install-mod | dashboard <slug> | open-worktree <slug>
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+PHASES = ["spec", "design", "plan", "build", "review", "learn"]
+ARTIFACTS = {"spec": "spec.md", "design": "design.md", "plan": "plan.md",
+             "build": "implementation-notes.md", "review": "review/summary.md", "learn": "learnings-inbox.md"}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def git(*args, cwd=None, check=False):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r
+
+
+# ---------------------------------------------------------------- paths
+
+def paths(cwd=None):
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)
+    if common.returncode != 0:
+        return None
+    common = Path(common.stdout.strip())
+    main_root = common.parent
+    top = git("rev-parse", "--show-toplevel", cwd=cwd).stdout.strip()
+    return {
+        "BRAIN": str(main_root / ".factory"),
+        "GLOBAL": os.environ.get("SOFTWARE_FACTORY_HOME", str(Path.home() / ".software-factory")),
+        "MAIN_ROOT": str(main_root),
+        "WORKTREE_ROOT": top,
+        "IN_WORKTREE": str(Path(top).resolve() != main_root.resolve()).lower(),
+        "EXCLUDE_FILE": str(common / "info" / "exclude"),
+        "REPO": main_root.name,
+    }
+
+
+def need_paths():
+    p = paths()
+    if not p:
+        sys.exit("error: not inside a git repository")
+    return p
+
+
+def feature_dir(slug_or_dir):
+    d = Path(slug_or_dir)
+    if d.is_dir() and (d / "state.md").exists():
+        return d
+    return Path(need_paths()["BRAIN"]) / "features" / slug_or_dir
+
+
+def cmd_paths(args):
+    p = need_paths()
+    which = args[0] if args else "all"
+    if which == "brain":
+        print(p["BRAIN"])
+    elif which == "global":
+        print(p["GLOBAL"])
+    else:
+        for k, v in p.items():
+            print(f"{k}={v}")
+
+
+# ---------------------------------------------------------------- preflight
+
+def default_branch(main):
+    r = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=main)
+    if r.returncode == 0:
+        return r.stdout.strip().split("/", 1)[1]
+    for b in ("main", "master"):
+        if git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{b}", cwd=main).returncode == 0:
+            return b
+    return None
+
+
+def cmd_preflight(args):
+    """Checks the MAIN checkout (where onboarding/spec/design/plan read code and
+    where `git wta` branches from). Exit 0 = ok, 3 = problems (see JSON)."""
+    p = need_paths()
+    main = p["MAIN_ROOT"]
+    out = {"main_root": main, "problems": []}
+    has_origin = git("remote", "get-url", "origin", cwd=main).returncode == 0
+    out["fetched"] = has_origin and git("fetch", "--quiet", "origin", cwd=main).returncode == 0
+    if has_origin and not out["fetched"]:
+        out["problems"].append("git fetch origin failed (offline?) — up-to-date check uses the last fetch")
+    db = default_branch(main) if has_origin else None
+    out["default_branch"] = db
+    out["branch"] = git("rev-parse", "--abbrev-ref", "HEAD", cwd=main).stdout.strip()
+    dirty = [l for l in git("status", "--porcelain", cwd=main).stdout.splitlines() if l.strip()]
+    out["dirty"] = dirty[:20]
+    if not db:
+        out["problems"].append("could not determine the default branch (no origin/HEAD, main or master)")
+    elif out["branch"] != db:
+        out["problems"].append(f"main checkout is on '{out['branch']}', not the default branch '{db}'")
+    if dirty:
+        out["problems"].append(f"main checkout has {len(dirty)} uncommitted change(s)")
+    if db:
+        r = git("rev-list", "--left-right", "--count", f"HEAD...origin/{db}", cwd=main)
+        ahead, behind = (int(x) for x in r.stdout.split()) if r.returncode == 0 else (0, 0)
+        out["ahead"], out["behind"] = ahead, behind
+        if ahead:
+            out["problems"].append(f"main checkout has {ahead} local commit(s) not on origin/{db}")
+        if behind:
+            out["problems"].append(f"main checkout is {behind} commit(s) behind origin/{db}")
+        out["can_ff"] = out["branch"] == db and not dirty and ahead == 0 and behind > 0
+        if "--ff" in args and out["can_ff"]:
+            r = git("merge", "--ff-only", f"origin/{db}", cwd=main)
+            out["fast_forwarded"] = r.returncode == 0
+            if r.returncode == 0:
+                out["problems"] = [x for x in out["problems"] if "behind" not in x]
+                out["behind"] = 0
+                out["can_ff"] = False
+            else:
+                out["ff_error"] = r.stderr.strip()
+    out["head"] = git("rev-parse", "--short", "HEAD", cwd=main).stdout.strip()
+    out["ok"] = not [x for x in out["problems"] if not x.startswith("git fetch")]
+    print(json.dumps(out, indent=2))
+    sys.exit(0 if out["ok"] else 3)
+
+
+# ---------------------------------------------------------------- events
+
+def parse_value(v):
+    try:
+        return json.loads(v)
+    except (ValueError, TypeError):
+        return v
+
+
+def emit(fdir, etype, **fields):
+    fdir = Path(fdir)
+    if not fdir.is_dir():
+        return
+    rec = {"ts": now(), "type": etype, **{k: v for k, v in fields.items() if v is not None}}
+    with open(fdir / "events.jsonl", "a") as f:
+        f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+
+def cmd_event(args):
+    if len(args) < 2:
+        sys.exit("usage: event <slug> <type> [k=v ...]")
+    fdir = feature_dir(args[0])
+    if not fdir.is_dir():
+        sys.exit(f"error: no feature at {fdir}")
+    fields = {}
+    for kv in args[2:]:
+        k, _, v = kv.partition("=")
+        fields[k] = parse_value(v)
+    emit(fdir, args[1], **fields)
+
+
+def bind_session(brain, slug, sid, cwd):
+    sdir = Path(brain) / "sessions"
+    sdir.mkdir(parents=True, exist_ok=True)
+    rec = {"slug": slug, "session_id": sid, "terminal": os.environ.get("HC_TERMINAL_ID"),
+           "cwd": cwd, "ts": now()}
+    (sdir / f"{sid}.json").write_text(json.dumps(rec))
+    emit(Path(brain) / "features" / slug, "session", session_id=sid, terminal=rec["terminal"], cwd=cwd)
+
+
+def cmd_session(args):
+    if len(args) < 2 or not args[1] or "CLAUDE_SESSION_ID" in args[1]:
+        sys.exit("usage: session <slug> <session_id>")
+    p = need_paths()
+    bind_session(p["BRAIN"], args[0], args[1], os.getcwd())
+
+
+def read_state(fdir):
+    """Parses the YAML-ish front matter of state.md (flat keys + one-line inline maps)."""
+    st = {}
+    try:
+        text = (Path(fdir) / "state.md").read_text()
+    except OSError:
+        return st
+    m = re.match(r"---\n(.*?)\n---", text, re.S)
+    for line in (m.group(1) if m else "").splitlines():
+        k, sep, v = line.partition(":")
+        if not sep or line.startswith(" "):
+            continue
+        v = v.split(" #")[0].strip()
+        if v.startswith("{") and v.endswith("}"):
+            st[k.strip()] = {a.strip(): b.strip() for a, _, b in
+                             (x.partition(":") for x in v[1:-1].split(",")) if a.strip()}
+        else:
+            st[k.strip()] = v
+    return st
+
+
+def feature_for_worktree(brain, top):
+    top = os.path.realpath(top)
+    for sf in sorted(Path(brain, "features").glob("*/state.md")):
+        wt = read_state(sf.parent).get("worktree")
+        if wt and os.path.realpath(wt) == top:
+            return sf.parent.name
+    return None
+
+
+def cmd_feature_for_cwd(_args):
+    p = need_paths()
+    slug = feature_for_worktree(p["BRAIN"], p["WORKTREE_ROOT"])
+    if slug:
+        print(slug)
+    else:
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------- hooks
+
+def cmd_hook(_args):
+    try:
+        data = json.load(sys.stdin)
+        _hook(data)
+    except Exception as e:  # never break the session
+        print(f"factory hook: {e}", file=sys.stderr)
+    sys.exit(0)
+
+
+def _hook(data):
+    ev = data.get("hook_event_name")
+    sid = data.get("session_id") or ""
+    cwd = data.get("cwd") or os.getcwd()
+    p = paths(cwd)
+    if not p or not Path(p["BRAIN"]).is_dir():
+        return
+    brain = Path(p["BRAIN"])
+    sess = brain / "sessions" / f"{sid}.json"
+    slug = json.loads(sess.read_text()).get("slug") if sess.exists() else None
+
+    if ev == "SessionStart":
+        if not slug:
+            slug = feature_for_worktree(brain, p["WORKTREE_ROOT"])
+            if not slug:
+                return
+            bind_session(brain, slug, sid, cwd)
+        else:
+            emit(brain / "features" / slug, "session", session_id=sid,
+                 terminal=os.environ.get("HC_TERMINAL_ID"), cwd=cwd, source=data.get("source"))
+        st = read_state(brain / "features" / slug)
+        ctx = (f"This session is bound to software-factory feature '{slug}' "
+               f"(\"{st.get('title', '')}\", phase: {st.get('phase', '?')}). Its artifacts are in "
+               f"{brain}/features/{slug}/ (handoff.md has the context transferred from earlier sessions). "
+               f"To continue it, run /factory:feature {slug}.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
+        return
+
+    if not slug:
+        return
+    fdir = brain / "features" / slug
+    ti = data.get("tool_input") or {}
+    if ev == "PreToolUse":
+        emit(fdir, "agent_launch", tool_use_id=data.get("tool_use_id"), role=ti.get("description"),
+             agent_type=ti.get("subagent_type") or "general-purpose",
+             background=ti.get("run_in_background"))
+    elif ev == "PostToolUse":
+        tr = data.get("tool_response")
+        if isinstance(tr, str):
+            try:
+                tr = json.loads(tr)
+            except ValueError:
+                tr = {"text": tr}
+        tr = tr if isinstance(tr, dict) else {}
+        aid = tr.get("agentId") or tr.get("agent_id")
+        if not aid:
+            m = re.search(r"agentId:\s*([A-Za-z0-9_-]+)", json.dumps(tr))
+            aid = m.group(1) if m else None
+        emit(fdir, "agent_link", tool_use_id=data.get("tool_use_id"), agent_id=aid, status=tr.get("status"))
+    elif ev == "SubagentStart":
+        emit(fdir, "agent_start", agent_id=data.get("agent_id"), agent_type=data.get("agent_type"))
+    elif ev == "SubagentStop":
+        aid = data.get("agent_id") or "unknown"
+        report = None
+        msg = data.get("last_assistant_message")
+        if msg:
+            adir = fdir / "agents"
+            adir.mkdir(exist_ok=True)
+            report = adir / f"{aid}.md"
+            report.write_text(msg if isinstance(msg, str) else json.dumps(msg, indent=2))
+        emit(fdir, "agent_stop", agent_id=aid, agent_type=data.get("agent_type"),
+             transcript=data.get("agent_transcript_path"), report=str(report) if report else None)
+
+
+# ---------------------------------------------------------------- snapshot
+
+SEV_RE = re.compile(r"^###\s+\S+?-\d+\s*\[(blocking|major|minor)\]\s*(.*)$", re.M)
+
+
+def parse_slices(fdir):
+    try:
+        text = (Path(fdir) / "plan.md").read_text()
+    except OSError:
+        return []
+    out = []
+    for m in re.finditer(r"^##\s+Slice\s+(\S+)\s*[—–-]+\s*(.+)$", text, re.M):
+        body = text[m.end(): text.find("\n## ", m.end()) if "\n## " in text[m.end():] else len(text)]
+        acs = re.search(r"^-\s*ACs?:\s*(.+)$", body, re.M)
+        out.append({"id": m.group(1), "name": m.group(2).strip(), "acs": acs.group(1).strip() if acs else "",
+                    "status": "pending"})
+    return out
+
+
+def parse_rounds(fdir):
+    rdir = Path(fdir) / "review"
+    rounds = []
+    for d in sorted(rdir.glob("round-*"), key=lambda x: int(re.sub(r"\D", "", x.name) or 0)):
+        n = int(re.sub(r"\D", "", d.name) or 0)
+        reviewers = []
+        for f in sorted(d.glob("*.md")):
+            if f.name in ("verdict.md", "checks.md"):
+                continue
+            text = f.read_text(errors="replace")
+            counts = {"blocking": 0, "major": 0, "minor": 0}
+            findings = []
+            for sm in SEV_RE.finditer(text):
+                counts[sm.group(1)] += 1
+                findings.append({"severity": sm.group(1), "title": sm.group(2).strip()})
+            reviewers.append({"name": f.stem, "file": str(f), "counts": counts, "findings": findings[:30]})
+        r = {"n": n, "reviewers": reviewers, "decision": None, "fix": [], "deferred": 0, "rejected": 0,
+             "checks": str(d / "checks.md") if (d / "checks.md").exists() else None}
+        vf = d / "verdict.md"
+        if vf.exists():
+            vt = vf.read_text(errors="replace")
+            m = re.search(r"verdict:\s*(DONE|FIX|ESCALATE)", vt)
+            r["decision"] = m.group(1) if m else "?"
+            r["verdict"] = str(vf)
+            r["fix"] = [x.strip() for x in re.findall(r"^###\s+FX-\d+[^\n]*?\)\s*(.+)$", vt, re.M)] or \
+                       re.findall(r"^###\s+(FX-\d+.*)$", vt, re.M)
+
+            def table_rows(section):
+                sm = re.search(rf"^##\s+{section}\s*\n(.*?)(?=^##\s|\Z)", vt, re.M | re.S)
+                if not sm:
+                    return 0
+                rows = [l for l in sm.group(1).splitlines() if l.startswith("|")]
+                return max(0, len([l for l in rows if not re.match(r"^\|\s*-", l)]) - 1)
+            r["deferred"], r["rejected"] = table_rows("Deferred"), table_rows("Rejected")
+        rounds.append(r)
+    return rounds
+
+
+def read_events(fdir):
+    evs = []
+    try:
+        with open(Path(fdir) / "events.jsonl") as f:
+            for line in f:
+                try:
+                    evs.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return evs
+
+
+def build_agents(evs):
+    agents, by_tool, pending = {}, {}, []
+    for e in evs:
+        t = e["type"]
+        if t == "agent_launch":
+            a = {"id": None, "role": e.get("role") or "", "type": e.get("agent_type"), "status": "running",
+                 "started": e["ts"], "ended": None, "report": None, "transcript": None}
+            by_tool[e.get("tool_use_id")] = a
+            pending.append(a)
+        elif t == "agent_start":
+            a = next((x for x in pending if x["id"] is None and x["type"] == e.get("agent_type")), None)
+            if a is None:
+                a = {"id": None, "role": e.get("agent_type"), "type": e.get("agent_type"), "status": "running",
+                     "started": e["ts"], "ended": None, "report": None, "transcript": None}
+            a["id"] = e.get("agent_id")
+            agents[a["id"]] = a
+        elif t == "agent_link":
+            a = by_tool.get(e.get("tool_use_id"))
+            aid = e.get("agent_id")
+            if a and aid:
+                if aid in agents and agents[aid] is not a:  # FIFO type-match guessed wrong: merge
+                    other = agents[aid]
+                    other["role"] = a["role"] or other["role"]
+                    a["id"] = "dup"
+                    a["status"] = "merged"
+                else:
+                    a["id"] = aid
+                    agents[aid] = a
+        elif t == "agent_stop":
+            a = agents.get(e.get("agent_id"))
+            if a is None:
+                a = {"id": e.get("agent_id"), "role": e.get("agent_type"), "type": e.get("agent_type"),
+                     "started": None}
+                agents[a["id"]] = a
+            a.update(status="done", ended=e["ts"], report=e.get("report"), transcript=e.get("transcript"))
+    seen, out = set(), []
+    for a in pending + list(agents.values()):
+        if id(a) in seen or a.get("status") == "merged":
+            continue
+        seen.add(id(a))
+        out.append(a)
+    return out
+
+
+def cmd_snapshot(args):
+    fdir = feature_dir(args[0])
+    st = read_state(fdir)
+    evs = read_events(fdir)
+    phase = st.get("phase", "spec")
+    gates = st.get("gates") or {}
+    idx = PHASES.index(phase) if phase in PHASES else (len(PHASES) if phase == "done" else 0)
+
+    waiting = {}
+    for e in evs:
+        if e["type"] == "gate":
+            waiting[e.get("phase")] = e.get("status") == "waiting"
+    phases = []
+    for i, ph in enumerate(PHASES):
+        status = "done" if i < idx else "active" if i == idx else "pending"
+        if status == "active" and waiting.get(ph):
+            status = "waiting"
+        art = Path(fdir) / ARTIFACTS[ph]
+        phases.append({"id": ph, "status": status, "gate": gates.get(ph),
+                       "artifact": str(art) if art.exists() else None})
+
+    slices = parse_slices(fdir)
+    sl = {s["id"]: s for s in slices}
+    for e in evs:
+        if e["type"] == "slice":
+            sid = str(e.get("id"))
+            s = sl.setdefault(sid, {"id": sid, "name": e.get("name", ""), "acs": "", "status": "pending"})
+            slices = slices if sid in [x["id"] for x in slices] else slices + [s]
+            s["status"] = e.get("status", s["status"])
+            if e.get("sha"):
+                s["sha"] = e["sha"]
+            if e.get("note"):
+                s["note"] = e["note"]
+
+    rounds = parse_rounds(fdir)
+    agents = build_agents(evs)
+    session = next((e for e in reversed(evs) if e["type"] == "session"), None)
+
+    running = [a for a in agents if a["status"] == "running"]
+    done_slices = [s for s in slices if s["status"] == "done"]
+    if phase == "done":
+        nxt = "Feature complete. Open the PR when ready."
+    elif waiting.get(phase):
+        nxt = f"Waiting for you: approve the {phase} gate in the session."
+    elif phase == "build":
+        todo = [s for s in slices if s["status"] != "done"]
+        nxt = f"Slice {todo[0]['id']}: {todo[0]['name']}" if todo else "Full toolchain run, then review."
+    elif phase == "review":
+        last = rounds[-1] if rounds else None
+        if last and last.get("decision") == "FIX":
+            nxt = f"Fixing {len(last['fix'])} item(s) from round {last['n']}, then round {last['n'] + 1}."
+        elif last and not last.get("decision"):
+            nxt = f"Round {last['n']}: reviewers, then the approver."
+        else:
+            nxt = "Round 1 reviewers."
+    else:
+        nxt = {"spec": "Spec interview → spec gate", "design": "Investigation → design → architecture critique → gate",
+               "plan": "Slicing → plan gate → worktree handoff", "learn": "Triage learnings with you"}.get(phase, "")
+
+    artifacts = [{"name": n, "path": str(Path(fdir) / n)} for n in
+                 ("state.md", "handoff.md", "spec.md", "design.md", "plan.md", "settled.md",
+                  "implementation-notes.md", "learnings-inbox.md", "review/summary.md")
+                 if (Path(fdir) / n).exists()]
+    print(json.dumps({
+        "feature": str(fdir), "state": st, "phases": phases, "slices": slices,
+        "slices_done": len(done_slices), "rounds": rounds,
+        "max_rounds": int(st.get("max_rounds") or 10), "agents": agents[-60:], "running": len(running),
+        "session": session, "next": nxt, "artifacts": artifacts, "events": evs[-80:],
+    }))
+
+
+# ---------------------------------------------------------------- transcript
+
+def cmd_transcript(args):
+    src, out = Path(args[0]), Path(args[1])
+    lines = [f"# Transcript\n\n`{src}`\n"]
+
+    def clip(s, n=3000):
+        s = s if isinstance(s, str) else json.dumps(s, indent=2)
+        return s if len(s) <= n else s[:n] + f"\n… ({len(s) - n} more chars)"
+    with open(src) as f:
+        for raw in f:
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            msg = rec.get("message") or {}
+            role = msg.get("role") or rec.get("type")
+            content = msg.get("content")
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            for b in content or []:
+                bt = b.get("type")
+                if bt == "text" and b.get("text", "").strip():
+                    lines.append(f"### {role}\n\n{clip(b['text'], 8000)}\n")
+                elif bt == "tool_use":
+                    lines.append(f"**→ {b.get('name')}**\n\n```json\n{clip(b.get('input'), 1500)}\n```\n")
+                elif bt == "tool_result":
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    lines.append(f"<details><summary>result</summary>\n\n```\n{clip(c or '', 2000)}\n```\n</details>\n")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines))
+    print(out)
+
+
+# ---------------------------------------------------------------- herdr
+
+def plugin_installed():
+    try:
+        return '"factory@' in (Path.home() / ".claude/plugins/installed_plugins.json").read_text()
+    except OSError:
+        return False
+
+
+def herdr_bin():
+    return shutil.which("herdr-app") or (str(Path.home() / ".local/bin/herdr-app")
+                                         if (Path.home() / ".local/bin/herdr-app").exists() else None)
+
+
+def herdr_home():
+    return Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
+
+
+def herdr(*args):
+    r = subprocess.run([herdr_bin(), *args], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout) if r.stdout.strip() else {}
+    except ValueError:
+        return {"error": r.stdout.strip() or r.stderr.strip()}
+
+
+def herdr_do(cmd, **kw):
+    return herdr("do", cmd, json.dumps({k: v for k, v in kw.items() if v is not None}))
+
+
+def herdr_space_of(terminal):
+    for s in herdr("ls").get("spaces", []):
+        for t in s.get("tabs", []):
+            if any(x.get("terminal") == terminal for x in t.get("terminals", [])):
+                return s["id"]
+    return None
+
+
+def herdr_tab_exists(tab):
+    return any(t["id"] == tab for s in herdr("ls").get("spaces", []) for t in s.get("tabs", []))
+
+
+def in_herdr():
+    return bool(os.environ.get("HC_TERMINAL_ID") and herdr_bin()) and \
+        subprocess.run([herdr_bin(), "status"], capture_output=True).returncode == 0
+
+
+MOD = "factory-dashboard"
+
+
+def install_mod():
+    src, dst = PLUGIN_ROOT / "herdr" / MOD, herdr_home() / "mods" / MOD
+    changed = False
+    dst.mkdir(parents=True, exist_ok=True)
+    for f in src.iterdir():
+        if f.is_file() and (not (dst / f.name).exists() or (dst / f.name).read_bytes() != f.read_bytes()):
+            shutil.copy2(f, dst / f.name)
+            changed = True
+    res = {"installed": str(dst), "changed": changed}
+    if changed:
+        r = subprocess.run([herdr_bin(), "check", str(dst)], capture_output=True, text=True)
+        res["check"] = "ok" if r.returncode == 0 else (r.stdout + r.stderr).strip()
+    return res
+
+
+def herdr_meta(fdir):
+    f = Path(fdir) / "herdr.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def open_dashboard(fdir, space):
+    meta = herdr_meta(fdir)
+    if meta.get("dashboard_tab") and herdr_tab_exists(meta["dashboard_tab"]):
+        return {"tab": meta["dashboard_tab"], "reused": True}
+    r = herdr_do("tab.new", space=space, mod=MOD, name=f"factory: {Path(fdir).name}",
+                 props={"feature": str(fdir), "plugin": str(PLUGIN_ROOT)}, focus=False)
+    meta.update(dashboard_tab=r.get("tab"), dashboard_space=space)
+    (Path(fdir) / "herdr.json").write_text(json.dumps(meta))
+    return r
+
+
+def cmd_herdr(args):
+    sub = args[0] if args else "detect"
+    if sub == "detect":
+        ok = in_herdr()
+        out = {"herdr": ok}
+        if ok:
+            out.update(terminal=os.environ["HC_TERMINAL_ID"], space=herdr_space_of(os.environ["HC_TERMINAL_ID"]))
+        print(json.dumps(out))
+        sys.exit(0 if ok else 1)
+    if not in_herdr():
+        print(json.dumps({"herdr": False}))
+        sys.exit(1)
+    if sub == "install-mod":
+        print(json.dumps(install_mod()))
+    elif sub == "dashboard":
+        fdir = feature_dir(args[1])
+        res = install_mod()
+        space = herdr_space_of(os.environ["HC_TERMINAL_ID"])
+        print(json.dumps({"mod": res, "dashboard": open_dashboard(fdir, space)}))
+    elif sub == "open-worktree":
+        fdir = feature_dir(args[1])
+        st = read_state(fdir)
+        wt = st.get("worktree")
+        if not wt or not Path(wt).is_dir():
+            sys.exit("error: state.md has no existing worktree")
+        install_mod()
+        meta = herdr_meta(fdir)
+        # Retire the dashboard in the old (main checkout) space; it reopens in the worktree's space.
+        if meta.get("dashboard_tab") and herdr_tab_exists(meta["dashboard_tab"]):
+            herdr_do("tab.close", id=meta["dashboard_tab"], confirmed=True)
+        meta.pop("dashboard_tab", None)
+        (fdir / "herdr.json").write_text(json.dumps(meta))
+        claude = json.loads(os.environ.get("FACTORY_CLAUDE_ARGV", '["claude"]'))
+        if not plugin_installed() and "--plugin-dir" not in claude:
+            claude += ["--plugin-dir", str(PLUGIN_ROOT)]  # dev mode: plugin loaded from its checkout
+        # Unnamed space in the worktree folder → Herdr nests it under the repo's space.
+        sp = herdr_do("space.new", folder=wt, argv=claude, task=f"/factory:feature {fdir.name}")
+        if sp.get("error"):
+            print(json.dumps(sp))
+            sys.exit(1)
+        dash = open_dashboard(fdir, sp.get("space"))
+        meta = herdr_meta(fdir)
+        meta.update(worktree_space=sp.get("space"), worktree_terminal=sp.get("terminal"))
+        (fdir / "herdr.json").write_text(json.dumps(meta))
+        emit(fdir, "handoff", to="worktree", space=sp.get("space"), terminal=sp.get("terminal"))
+        print(json.dumps({"space": sp, "dashboard": dash}))
+    else:
+        sys.exit(f"unknown herdr subcommand {sub}")
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    cmd, args = sys.argv[1], sys.argv[2:]
+    fn = {"paths": cmd_paths, "preflight": cmd_preflight, "event": cmd_event, "session": cmd_session,
+          "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
+          "transcript": cmd_transcript, "herdr": cmd_herdr}.get(cmd)
+    if not fn:
+        sys.exit(__doc__)
+    fn(args)
+
+
+if __name__ == "__main__":
+    main()

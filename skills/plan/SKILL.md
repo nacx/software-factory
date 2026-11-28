@@ -10,9 +10,12 @@ Goal: a sequence of slices that a fresh implementer subagent can execute one at 
 ending green and committed. Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`, load the brain for
 `plan`, plus `spec.md`, `design.md` and `settled.md`.
 
+Emit `phase phase=plan status=start`.
+
 ## Slicing rules
 
-- **Slice 0: contracts.** Interfaces, types, API schemas, stubs that compile and return
+- **Slice 0: contracts.** Interfaces, types, API schemas (for proto APIs: the `.proto` changes,
+  `buf generate`, and handler stubs returning `UNIMPLEMENTED`), stubs that compile and return
   "not implemented", and wiring/registration skeletons. No behavior. After slice 0 the acceptance-test
   writer can compile its tests against these contracts (the tests fail, as they should).
 - **Extraction slices come next**, if the design has any **Extract** decisions: create the shared
@@ -54,6 +57,8 @@ Branch: <slug> · Worktree: (created at build)
 
 ## Gate
 
-Summary: number of slices, the order, any extraction slices, and the riskiest slice. Options:
+Emit `gate phase=plan status=waiting`. Summary: number of slices, the order, any extraction slices, and the riskiest slice. Options:
 **Approve**, **Request changes**, **Back to design**. On approval, set `gates.plan: approved`
-and `phase: build`. The conductor then creates the worktree.
+The conductor then creates the worktree and hands off to a new session there.
+
+Slice headings must keep the exact form `## Slice <id> — <name>` and the `- ACs:` line: the dashboard parses them.

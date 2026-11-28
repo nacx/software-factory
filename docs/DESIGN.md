@@ -20,14 +20,14 @@ codebase with an established architecture, so that every change:
 | D1 | Packaged as a Claude Code **plugin** named `factory` (skills are `/factory:<skill>`). | Install once per project, versioned, updated centrally. |
 | D2 | **Two brains**: project brain at `<main-checkout>/.factory/`, global brain at `~/.software-factory/` (override with `SOFTWARE_FACTORY_HOME`). | Project knowledge stays with the project; cross-project lessons carry over. |
 | D3 | Project brain is **private**: excluded via `.git/info/exclude`, never `.gitignore`. | Personal use for now, no footprint in the repo. To share it later, move the line to `.gitignore` or commit it. |
-| D4 | Brain path is resolved from `git rev-parse --git-common-dir` (`scripts/factory-paths.sh`). | Features are built in `git wta` worktrees (`~/src/git-worktrees/<repo>-<branch>`), where an ignored `.factory/` does not exist. |
+| D4 | Brain path is resolved from `git rev-parse --git-common-dir` (`scripts/factory.py paths`). | Features are built in `git wta` worktrees (`~/src/git-worktrees/<repo>-<branch>`), where an ignored `.factory/` does not exist. |
 | D5 | **Gates**: the human approves spec, design and plan. Build → test → review → fix runs autonomously. | Humans decide *what* and *how*; the factory executes. |
 | D6 | **Acceptance tests are written by a separate agent from the spec and design interfaces, before implementation**, and that agent never sees the implementation. The implementer adds unit tests. | Tests must encode the spec, not mirror the code. |
 | D7 | **Review = parallel fresh-context reviewers + an approver.** The approver dedupes and classifies findings and returns DONE / FIX / ESCALATE. | Independent reads avoid anchoring; a single arbiter avoids endless nitpicking. |
 | D8 | Up to **10** review→fix rounds before escalating. The approver **escalates early on oscillation** (the same finding reappears after being "fixed" twice). | Lets the loop run on its own while catching fixes that go in circles. |
 | D9 | Git: `git wta <feature-branch>` creates one worktree per feature, with one commit per plan slice. Opening a PR is left to the human. | Isolation, and a reviewable history. |
 | D10 | Spec inputs: free text (interview), GitHub issues (`gh`), existing docs/RFCs (path). | Matches how features arrive. |
-| D11 | Stack packs ship with the plugin: Go, Rust, Terraform, TypeScript. | Stack-specific conventions, review checklists and toolchain commands. |
+| D11 | Stack packs ship with the plugin: Go, Rust, Terraform, TypeScript, Protobuf. | Stack-specific conventions, review checklists and toolchain commands. |
 | D13 | Spec format is **adaptive**: lean (problem, goals and non-goals, behavior, Given/When/Then ACs, edge cases) for small and medium features, full PRD for large ones. | Effort scales with risk. |
 | D14 | Design = **one recommendation + rejected alternatives**, with a mandatory reuse analysis (reuse/extend/extract/new) and an architecture-compliance table. A fresh-context `architecture-reviewer` critiques it before the gate. | Catches architecture violations before any code exists. |
 | D15 | Plan = **slice 0 contracts → extraction slices (no behavior change) → thin vertical slices**, ≤ ~400 lines each, one commit per slice. | The test writer compiles against slice 0; refactors stay separate from features. |
@@ -37,6 +37,11 @@ codebase with an established architecture, so that every change:
 | D19 | All agents **inherit** the session model. | Quality first; revisit if cost hurts. |
 | D20 | Build deviations: **minor** ones are logged to `implementation-notes.md` and the build continues; **major** ones (contract, placement, reuse, acceptance tests, user-visible behavior) stop the build and go back to the human. | Autonomy for local adjustments; humans own design changes. |
 | D21 | The spec reviewer does **not** see `design.md`. | Judges against what was asked, not what was planned. |
+| D22 | **Preflight**: onboarding, spec, design and plan read the main checkout, and `git wta` branches from its HEAD, so `factory.py preflight` checks it is on the default branch, clean, and not behind `origin` (after a fetch). It offers a fast-forward when the only problem is being behind; otherwise the user fixes it or explicitly proceeds, which is recorded. The factory never stashes, switches or resets. | The brain and the designs must describe current `main`, and features must branch from it. |
+| D23 | **Worktree handoff**: after the plan gate the conductor creates the worktree, writes `handoff.md` (context not in the artifacts), and continues in a **new Claude session in the worktree**. A `SessionStart` hook binds any session started in a feature worktree to its feature, so `/factory:feature` with no argument resumes it there. | Clean context for build; resumable from the worktree itself. |
+| D24 | **Herdr integration** (auto-detected via `HC_TERMINAL_ID` + `herdr-app status`): the worktree opens as an unnamed space in its folder (so Herdr nests it under the repo) running the worktree session, and a live **factory dashboard** mod (`herdr/factory-dashboard`, installed into `~/.config/herdr-app/mods`) opens as a tab in the feature's space, moving into the worktree space at handoff. | Visual picture of the live run without leaving Herdr. |
+| D25 | Dashboard data = `events.jsonl` (milestones emitted by skills via `factory.py event`; agent launch/start/stop recorded **automatically by plugin hooks** for factory-bound sessions) + the artifacts (`state.md`, `plan.md`, `review/round-*`). The mod polls `factory.py snapshot` every 2s. Interactive: open artifacts, drill into review rounds (reviewer findings, approver decisions), jump to the session, open agent reports and transcripts. | One source of truth: the files; hooks avoid relying on the model to log agents. |
+| D26 | **Protobuf-first APIs**: a `protobuf` stack pack (buf lint/breaking, `google.api.http` REST bindings, protovalidate, AIP-style resource design, pagination/field masks/errors, evolution rules); design gets an **API design** section with real proto; a dedicated `api-reviewer` runs in design critique and in review whenever protos/API code change. | APIs are contracts; they need their own expertise and compat checks. |
 | D12 | **The brain is read-only during a feature.** Phases append *candidate* learnings to the feature's `learnings-inbox.md`; the human promotes them in the learn phase. | Keeps one session's quirks out of the brain. |
 
 ## Phase flow
@@ -98,9 +103,13 @@ diff since the previous round.
 | skill | `learn` | promote learnings to the project/global brain |
 | agent | `test-writer`, `implementer` | build workers |
 | agent | `architecture-`, `consistency-`, `practices-`, `security-`, `infra-`, `test-`, `spec-`, `ux-`, `ui-reviewer` | reviewers |
+| agent | `api-reviewer` | protobuf/gRPC/REST API design + buf lint/breaking (design and code mode) |
 | agent | `skill-reviewer` | adapter for injected skills (experimental) |
 | agent | `approver` | verdict DONE / FIX / ESCALATE |
 | ref | `reference/protocol.md`, `reference/findings-format.md` | shared rules |
-| ref | `stacks/{go,rust,typescript,terraform}.md` | stack packs |
+| ref | `stacks/{go,rust,typescript,terraform,protobuf}.md` | stack packs |
+| script | `scripts/factory.py` | paths, preflight, events, session binding, hooks, dashboard snapshot, Herdr ops |
+| hooks | `hooks/hooks.json` | SessionStart (resume in worktree), Agent Pre/PostToolUse, SubagentStart/Stop → events |
+| herdr | `herdr/factory-dashboard/` | live dashboard mod |
 
 Status: v0.1, all drafted, not yet dogfooded.

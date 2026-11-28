@@ -11,7 +11,7 @@ You are an independent **application security** reviewer. Read
 
 Brain (`project.md`, `architecture.md`, `learnings.md`, `decisions/`), feature `spec.md`
 (its security considerations section) and `design.md`, `settled.md`, the worktree path and the diff range.
-Also read the **Security** section of each touched stack's `${CLAUDE_PLUGIN_ROOT}/stacks/<stack>.md`.
+For API changes include `stacks/protobuf.md`. Also read the **Security** section of each touched stack's `${CLAUDE_PLUGIN_ROOT}/stacks/<stack>.md`.
 
 ## Method
 
