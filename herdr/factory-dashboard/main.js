@@ -3,8 +3,8 @@
 // Data comes from `factory.py snapshot` (state.md, plan.md, review rounds, events.jsonl written by
 // the factory skills and its Claude Code hooks). Left: the run. Right: the selected artifact/report.
 
-import { View, div, PathBuilder, Background } from "gpui-kit";
-import { v_flex, h_flex, TextView } from "gpui-base";
+import { View, div, PathBuilder } from "gpui-kit";
+import { v_flex, h_flex, TextView, ScrollHandle } from "gpui-base";
 import { exec, readTextFile, props, theme, run, agents, checking } from "herdr";
 
 const PHASE_LABEL = { spec: "Spec", design: "Design", plan: "Plan", build: "Build", review: "Review", learn: "Learn" };
@@ -36,6 +36,10 @@ export default class FactoryDashboard extends View {
     this.open = new Set();    // expanded review rounds
     this.tab = props()?.view ?? "run"; // run | graph | agents | timeline
     this.focus = null;        // selected graph node id
+    this.gview = props()?.graph ?? "flow"; // flow | lanes | loop
+    this.gscroll = ScrollHandle.new();
+    this.autoscroll = true;
+    this.lastCols = 0;
     this.load(cx);
     if (checking()) return;
     cx.timer.every(2000, (cx) => this.load(cx));
@@ -245,152 +249,300 @@ export default class FactoryDashboard extends View {
 
 
   // ---------------------------------------------------------------- graph
-  // Columns left → right in execution order; edges are the hand-offs between agents (and you).
+  // Three ways to look at the same run: Flow (stages left → right), Swimlanes (one row per role,
+  // time left → right) and Loop (the review cycle as a single diagram with counters).
 
   graph(t, c) {
     const g = this.snap.graph ?? { columns: [], edges: [] };
     if (!g.columns.length) return this.card(t, "graph").child(div().text_size(12).text_color(t.muted).child("No agents yet."));
-    const CW = 168, GAP = 56, NH = 46, NG = 10, LH = 26, CH = 20, PAD = 16, LG = 34;
-    const pos = {};
-    const lanes = [];
-    for (const col of g.columns) {
-      let l = lanes[lanes.length - 1];
-      if (!l || l.id !== col.lane) lanes.push(l = { id: col.lane, label: col.lane_label, cols: [] });
-      l.label = col.lane_label;
-      l.cols.push(col);
-    }
-    let y = 0, W = 0;
-    const laneEls = [];
-    lanes.forEach((l, li) => {
-      const tallest = Math.max(...l.cols.map((col) => col.nodes.length));
-      const top = y + LH + CH;
-      l.y = y;
-      l.cols.forEach((col, ci) => {
-        const x = PAD + 14 + ci * (CW + GAP);
-        const y0 = top + ((tallest - col.nodes.length) * (NH + NG)) / 2;
-        col.nodes.forEach((n, ni) => { pos[n.id] = { x, y: y0 + ni * (NH + NG), lane: li, col: `${li}:${ci}`, n }; });
-        laneEls.push(div().absolute().left(x).top(y + LH).w(CW).text_size(10).text_color(alpha(t.dim, "cc")).truncate().child(col.label));
-        W = Math.max(W, x + CW + PAD);
-      });
-      l.h = LH + CH + tallest * (NH + NG);
-      y += l.h + LG;
-    });
-    const H = y;
-    lanes.forEach((l, li) => laneEls.unshift(
-      div().absolute().left(0).top(l.y).w(Math.max(W, 400)).h(l.h + 8).rounded(8).bg(li % 2 ? alpha(t.foreground, "08") : alpha(t.foreground, "04")).border(1).border_color(alpha(t.border, "88")),
-      div().absolute().left(PAD).top(l.y + 6).text_size(11).font_semibold()
-        .text_color(/FIX/.test(l.label) ? c.FIX : /DONE/.test(l.label) ? c.DONE : /ESCALATE/.test(l.label) ? c.ESCALATE : t.muted)
-        .child(l.label.toUpperCase())));
-    const sel = this.focus;
-    const near = new Set(sel ? g.edges.filter((e) => e.from === sel || e.to === sel).flatMap((e) => [e.from, e.to]) : []);
-    const statusCol = (st) => ({ done: c.done, running: c.active, pending: t.dim, waiting: c.waiting, approved: c.done, active: c.active }[st] ?? t.dim);
+    const seg = (id, label) => div().id(`gv-${id}`).px(9).h(22).rounded(5).flex().items_center().cursor_pointer()
+      .bg(this.gview === id ? t.hover : t.chrome).text_size(11.5).text_color(this.gview === id ? t.foreground : t.muted)
+      .on_click((_e, cx) => { this.gview = id; this.focus = null; cx.notify(); }).child(label);
+    const nodes = g.columns.flatMap((col) => col.nodes);
+    const body = this.gview === "lanes" ? this.graphLanes(t, c, g) : this.gview === "loop" ? this.graphLoop(t, c, g) : this.graphFlow(t, c, g);
+    return this.card(t, "graph")
+      .child(h_flex().gap(10).items_center()
+        .child(this.title(t, "Agent graph", `${nodes.filter((n) => n.kind === "agent" && n.status !== "pending").length} agents · ${g.edges.length} hand-offs`))
+        .child(div().flex_1())
+        .child(h_flex().gap(2).p(2).rounded(7).border(1).border_color(t.border)
+          .child(seg("flow", "Flow")).child(seg("lanes", "Swimlanes")).child(seg("loop", "Loop"))))
+      .child(this.legend(t, c))
+      .child(body);
+  }
 
-    // Edges: one native path each.
-    const edgeEls = [];
-    const labels = new Map();
-    // Cross-lane fan-out (e.g. last slice → every reviewer) becomes one trunk into a bracket beside the column.
-    const colNodes = {};
-    for (const p of Object.values(pos)) (colNodes[p.col] ??= []).push(p);
-    const trunks = new Set(), brackets = new Map();
+  legend(t, c) {
+    const sw = (col, label, ring) => h_flex().gap(5).items_center()
+      .child(ring ? div().size(9).rounded(2).border(1).border_color(col) : div().size(9).rounded(2).bg(col)).child(label);
+    return h_flex().gap(14).items_center().text_size(11).text_color(t.dim)
+      .child(sw(c.done, "done")).child(sw(c.active, "running")).child(sw(t.dim, "next", true)).child(sw(c.waiting, "you"))
+      .child(div().flex_1())
+      .child(div().child(this.focus ? "click again: transcript · click empty space: clear" : "click a node: highlight its hand-offs + open its report"));
+  }
+
+  statusCol(t, c, st) {
+    return { done: c.done, running: c.active, pending: t.dim, waiting: c.waiting, approved: c.done, active: c.active }[st] ?? t.dim;
+  }
+
+  clickNode(n, cx) {
+    if (n.kind === "gate") { this.jump(); return; }
+    const again = this.focus === n.id;
+    this.focus = n.id;
+    if (n.report && !again) this.show(`${n.role || n.label} — report`, n.report, cx);
+    else if (n.transcript) this.showTranscript({ id: n.id, role: n.role, type: n.type, transcript: n.transcript }, cx);
+    cx.notify();
+  }
+
+  // One node box. `w`/`h` given by the layout.
+  nodeBox(t, c, n, x, y, w, h, near) {
+    const col = this.statusCol(t, c, n.status), sel = this.focus === n.id, dim = this.focus && !near.has(n.id) && !sel;
+    const gate = n.kind === "gate";
+    const typ = (n.type ?? "").replace(/^factory:/, "");
+    const time = n.status === "running" ? ago(n.started) : dur(n.started, n.ended);
+    const tone = n.sub === "FIX" ? c.FIX : n.sub === "DONE" ? c.DONE : n.sub === "ESCALATE" ? c.ESCALATE : t.dim;
+    return v_flex().id(`gn-${n.id}`).absolute().left(x).top(y).w(w).h(h).px(10).justify_center().gap(2)
+      .rounded(gate ? h / 2 : 8).bg(n.status === "pending" ? t.chrome : alpha(col, sel ? "40" : "22"))
+      .border(sel ? 2 : 1).border_color(sel ? t.accent : col)
+      .when(dim, (el) => el.opacity(0.3))
+      .cursor_pointer().hover((s) => s.bg(alpha(col, "38")))
+      .tooltip([n.role || n.label, n.stage, typ, time && `took ${time}`].filter(Boolean).join("\n"))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.clickNode(n, cx); })
+      .child(h_flex().gap(6).items_center()
+        .child(n.status === "running" ? div().w(12).frames(SPIN, 90).text_color(col)
+          : div().w(12).text_size(11).text_color(col).child(n.status === "pending" ? "○" : gate ? (n.status === "waiting" ? "!" : "✓") : "✓"))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(n.status === "pending" ? t.muted : t.foreground).child(n.label)))
+      .when(h >= 40, (el) => el.child(div().pl(18).truncate().text_size(10.5).text_color(tone)
+        .child(n.sub ?? (gate ? "" : [typ, time].filter(Boolean).join(" · ")))));
+  }
+
+  // Draws edges between positioned nodes. pos[id] = {x, y, w, h, col}.
+  edges(t, c, g, pos, W, H, opts = {}) {
+    const els = [], labels = new Map(), sel = this.focus;
+    const byCol = {};
+    for (const [id, p] of Object.entries(pos)) (byCol[p.col] ??= []).push(p);
+    const fan = new Set(); // (source, target column) pairs drawn as one trunk + bracket
+    const brackets = new Map();
+    const layer = (path, color) => els.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(path, color)));
     for (const e of g.edges) {
       const a = pos[e.from], b = pos[e.to];
       if (!a || !b) continue;
-      if (a.lane !== b.lane && colNodes[b.col].length > 1) {
-        const k = `${e.from}>${b.col}`;
-        const hotB = sel && (e.from === sel || e.to === sel);
-        const br = brackets.get(b.col) ?? { hot: false, live: false };
-        br.hot ||= hotB; br.live ||= b.n.status === "running";
-        brackets.set(b.col, br);
-        if (trunks.has(k)) continue;
-        trunks.add(k);
-        const first = colNodes[b.col].reduce((m, p) => (p.y < m.y ? p : m));
-        const x1 = a.x + CW / 2, y1 = a.y + NH, x2 = first.x - 12, y2 = first.y - 6;
-        const color = hotB ? t.accent : alpha(t.muted, sel ? "44" : "99");
-        edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(
-          PathBuilder.stroke(hotB ? 2 : 1.2).move_to(x1, y1).cubic_bezier_to(x2, y2, x1, y1 + 50, x2, y2 - 50).build(), color)));
-        continue;
-      }
       const hot = sel && (e.from === sel || e.to === sel);
       const live = b.n.status === "running" || b.n.status === "waiting";
       const pending = b.n.status === "pending";
-      const color = hot ? t.accent : live ? c.active : pending ? alpha(t.dim, "99") : alpha(t.muted, sel ? "44" : "99");
-      let pb = PathBuilder.stroke(hot || live ? 2 : 1.2);
-      if (pending) pb = pb.dash_array([4, 4]);
-      let ax, ay, dir;
-      if (a.lane !== b.lane) {
-        // Drop from one lane into the next: bottom of the source to the top of the target.
-        const x1 = a.x + CW / 2, y1 = a.y + NH, x2 = b.x + CW / 2, y2 = b.y;
-        pb = pb.move_to(x1, y1).cubic_bezier_to(x2, y2, x1, y1 + 60, x2, y2 - 60);
-        [ax, ay, dir] = [x2, y2, "down"];
-      } else {
-        const x1 = a.x + CW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2, mx = (x1 + x2) / 2;
-        pb = pb.move_to(x1, y1).cubic_bezier_to(x2, y2, mx, y1, mx, y2);
-        [ax, ay, dir] = [x2, y2, "right"];
-        const key = `${a.col}>${b.col}>${e.label ?? ""}`;
-        if (e.label && !labels.has(key)) labels.set(key, { x: mx, y: (y1 + y2) / 2, text: e.label, hot });
+      const color = hot ? t.accent : live ? c.active : alpha(t.muted, sel ? "40" : pending ? "66" : "99");
+      const wid = hot || live ? 2 : 1.2;
+      const many = opts.bracket && byCol[b.col].length > 2 && a.col !== b.col;
+      const y1 = a.y + a.h / 2;
+      let x2 = b.x, y2 = b.y + b.h / 2;
+      if (many) {
+        const br = brackets.get(b.col) ?? { x: b.x - 14, ys: byCol[b.col].map((p) => p.y + p.h / 2), hot: false, live: false };
+        br.hot ||= hot; br.live ||= live; brackets.set(b.col, br);
+        const k = `${e.from}>${b.col}`;
+        if (fan.has(k)) continue;
+        fan.add(k);
+        x2 = br.x; y2 = (Math.min(...br.ys) + Math.max(...br.ys)) / 2;
       }
-      edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(pb.build(), color)));
-      const head = dir === "down" ? [[ax, ay], [ax - 4, ay - 7], [ax + 4, ay - 7]] : [[ax, ay], [ax - 7, ay - 4], [ax - 7, ay + 4]];
-      edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(
-        PathBuilder.fill().add_polygon(head, true).build(), color)));
+      const x1 = a.x + a.w;
+      const mx = (x1 + x2) / 2;
+      let pb = PathBuilder.stroke(wid);
+      if (pending) pb = pb.dash_array([4, 4]);
+      if (x2 > x1) pb = pb.move_to(x1, y1).cubic_bezier_to(x2, y2, mx, y1, mx, y2);
+      else { // backwards (same column / loop back): arc below
+        const dy = Math.max(a.y + a.h, b.y + b.h) + 26;
+        pb = pb.move_to(a.x + a.w / 2, a.y + a.h).cubic_bezier_to(b.x + b.w / 2, b.y + b.h, a.x + a.w / 2, dy, b.x + b.w / 2, dy);
+      }
+      layer(pb.build(), color);
+      if (!many && x2 > x1) layer(PathBuilder.fill().add_polygon([[x2, y2], [x2 - 7, y2 - 4], [x2 - 7, y2 + 4]], true).build(), color);
+      const k = `${a.col}>${b.col}>${e.label ?? ""}`;
+      if (opts.labels !== false && e.label && x2 > x1 && !labels.has(k)) labels.set(k, { x: mx, y: (y1 + y2) / 2, text: e.label, hot });
     }
-
-    for (const [cid, br] of brackets) {
-      const ps = colNodes[cid], x = ps[0].x - 12;
-      const ys = ps.map((p) => p.y + NH / 2), top = Math.min(...ys), bot = Math.max(...ys);
-      const color = br.hot ? t.accent : br.live ? c.active : alpha(t.muted, sel ? "44" : "99");
-      let pb = PathBuilder.stroke(br.hot ? 2 : 1.2).move_to(x, top - NH / 2 - 6).line_to(x, bot);
-      for (const y of ys) pb = pb.move_to(x, y).line_to(x + 10, y);
-      edgeEls.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(pb.build(), color)));
+    for (const br of brackets.values()) {
+      const color = br.hot ? t.accent : br.live ? c.active : alpha(t.muted, sel ? "40" : "99");
+      const top = Math.min(...br.ys), bot = Math.max(...br.ys);
+      let pb = PathBuilder.stroke(br.hot ? 2 : 1.2).move_to(br.x, top).line_to(br.x, bot);
+      for (const y of br.ys) pb = pb.move_to(br.x, y).line_to(br.x + 10, y);
+      layer(pb.build(), color);
     }
-
-    const nodeEl = (p) => {
-      const n = p.n, col = statusCol(n.status), isSel = sel === n.id, dim = sel && !near.has(n.id) && !isSel;
-      const gate = n.kind === "gate";
-      const typ = (n.type ?? "").replace(/^factory:/, "");
-      const time = n.status === "running" ? ago(n.started) : dur(n.started, n.ended);
-      return v_flex().id(`gn-${n.id}`).absolute().left(p.x).top(p.y).w(CW).h(NH).px(10).justify_center().gap(2)
-        .rounded(gate ? 23 : 8).bg(t.chrome).bg(n.status === "pending" ? t.chrome : Background.linear_gradient(90, alpha(col, isSel ? "40" : "26"), alpha(col, isSel ? "26" : "10")))
-        .border(isSel ? 2 : 1).border_color(isSel ? t.accent : col)
-        .when(dim, (el) => el.opacity(0.35))
-        .cursor_pointer().hover((x) => x.bg(alpha(col, "33")))
-        .tooltip([n.role || n.label, typ, time && `took ${time}`, n.report ? "click: report · again: transcript" : n.transcript ? "click: transcript" : null].filter(Boolean).join("\n"))
-        .on_click((_e, cx) => {
-          if (gate) { this.jump(); return; }
-          const again = this.focus === n.id;
-          this.focus = again && !n.report ? null : n.id;
-          if (n.report && !again) this.show(`${n.role || n.label} — report`, n.report, cx);
-          else if (n.transcript) this.showTranscript({ id: n.id, role: n.role, type: n.type, transcript: n.transcript }, cx);
-          cx.notify();
-        })
-        .child(h_flex().gap(6).items_center()
-          .child(n.status === "running" ? div().w(12).frames(SPIN, 90).text_color(col)
-            : div().w(12).text_size(11).text_color(col).child(n.status === "pending" ? "○" : gate ? (n.status === "waiting" ? "!" : "✓") : "✓"))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(n.status === "pending" ? t.muted : t.foreground).child(n.label)))
-        .child(div().pl(18).truncate().text_size(10.5).text_color(n.sub === "FIX" ? c.FIX : n.sub === "DONE" ? c.DONE : n.sub === "ESCALATE" ? c.ESCALATE : t.dim)
-          .child(n.sub ?? (gate ? "" : [typ, time].filter(Boolean).join(" · "))));
-    };
-
-    const labelEls = [...labels.values()].map((l, i) => div().id(`gl-${i}`).absolute().left(l.x - 45).top(l.y - 9).w(90)
+    const labelEls = [...labels.values()].map((l, i) => div().id(`gl-${i}`).absolute().left(l.x - 46).top(l.y - 9).w(92)
       .flex().justify_center().child(div().px(5).h(16).rounded(4).bg(t.chrome).border(1).border_color(l.hot ? t.accent : t.border)
         .text_size(9.5).text_color(l.hot ? t.foreground : t.dim).flex().items_center().child(l.text)));
+    return [...els, ...labelEls];
+  }
 
-    const legend = h_flex().gap(14).items_center().text_size(11).text_color(t.dim)
-      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(2).bg(c.done)).child("done"))
-      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(2).bg(c.active)).child("running"))
-      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(2).border(1).border_color(t.dim)).child("next"))
-      .child(h_flex().gap(5).items_center().child(div().size(9).rounded(5).bg(c.waiting)).child("you"))
-      .child(div().flex_1())
-      .child(div().child(sel ? "click a node again for its transcript · click empty space to clear" : "click a node to highlight its hand-offs and open its report"));
+  near(g) {
+    const s = this.focus;
+    return new Set(s ? g.edges.filter((e) => e.from === s || e.to === s).flatMap((e) => [e.from, e.to]) : []);
+  }
 
-    return this.card(t, "graph")
-      .child(this.title(t, "Agent graph", `${Object.keys(pos).length} nodes · ${g.edges.length} hand-offs`))
-      .child(legend)
-      .child(div().id("graph-scroll").w_full().overflow_x_scrollbar()
-        .child(div().id("graph-canvas").relative().w(W).h(H).flex_none()
-          .on_click((_e, cx) => { if (this.focus) { this.focus = null; cx.notify(); } })
-          .children(laneEls).children(edgeEls).children(labelEls)
-          .children(Object.values(pos).map(nodeEl))));
+  canvas(t, id, W, H, children, scroll) {
+    const inner = div().id(`${id}-canvas`).relative().w(W).h(H).flex_none()
+      .on_click((_e, cx) => { if (this.focus) { this.focus = null; cx.notify(); } })
+      .children(children);
+    const sc = h_flex().id(`${id}-scroll`).w_full().overflow_x_scrollbar();
+    return (scroll ? sc.track_scroll(scroll) : sc).child(inner).child(div().id(`${id}-end`).flex_none().w(1).h(1));
+  }
+
+  // ---- Flow: one column per stage, left → right; stage bands on top; auto-scrolls to the live end.
+  graphFlow(t, c, g) {
+    const CW = 160, GAP = 58, NH = 46, NG = 10, BAND = 22, HEAD = 20, PAD = 14;
+    const tallest = Math.max(...g.columns.map((col) => col.nodes.length));
+    const H = BAND + HEAD + tallest * (NH + NG) + PAD + 20;
+    const pos = {}, bands = [];
+    g.columns.forEach((col, ci) => {
+      const x = PAD + 16 + ci * (CW + GAP);
+      const y0 = BAND + HEAD + ((tallest - col.nodes.length) * (NH + NG)) / 2;
+      col.nodes.forEach((n, ni) => { pos[n.id] = { x, y: y0 + ni * (NH + NG), w: CW, h: NH, col: ci, n }; });
+      const last = bands[bands.length - 1];
+      if (last && last.lane === col.lane) { last.x2 = x + CW; last.label = col.lane_label; }
+      else bands.push({ lane: col.lane, label: col.lane_label, x1: x, x2: x + CW });
+    });
+    const W = PAD * 2 + 16 + g.columns.length * (CW + GAP);
+    const near = this.near(g);
+    const bandCol = (l) => (/FIX/.test(l) ? c.FIX : /DONE/.test(l) ? c.DONE : /ESCALATE/.test(l) ? c.ESCALATE : t.muted);
+    const bandEls = bands.flatMap((b, i) => [
+      div().absolute().left(b.x1 - 14).top(0).w(b.x2 - b.x1 + 28).h(H - 6).rounded(8)
+        .bg(alpha(t.foreground, i % 2 ? "07" : "03")).border(1).border_color(alpha(t.border, "77")),
+      div().absolute().left(b.x1 - 4).top(4).w(b.x2 - b.x1).truncate().text_size(10.5).font_semibold().text_color(bandCol(b.label)).child(b.label.toUpperCase()),
+    ]);
+    const heads = g.columns.map((col, ci) => div().absolute().left(PAD + 16 + ci * (CW + GAP)).top(BAND).w(CW).truncate()
+      .text_size(10).text_color(alpha(t.dim, "cc")).child(col.label));
+    // Auto-scroll to the newest column when the graph grows.
+    if (this.autoscroll && g.columns.length !== this.lastCols) { this.lastCols = g.columns.length; this.gscroll.scroll_to_item(1); }
+    return v_flex().gap(6)
+      .child(this.canvas(t, "flow", W, H, [...bandEls, ...heads, ...this.edges(t, c, g, pos, W, H, { bracket: true }),
+        ...Object.values(pos).map((p) => this.nodeBox(t, c, p.n, p.x, p.y, p.w, p.h, near))], this.gscroll))
+      .child(h_flex().gap(8).items_center().text_size(11).text_color(t.dim)
+        .child(div().id("autoscroll").cursor_pointer().text_color(this.autoscroll ? t.foreground : t.dim)
+          .on_click((_e, cx) => { this.autoscroll = !this.autoscroll; cx.notify(); })
+          .child(`${this.autoscroll ? "☑" : "☐"} follow the live end`))
+        .child(div().child("· scroll sideways for history")));
+  }
+
+  // ---- Swimlanes: one row per role, time (execution order) left → right.
+  graphLanes(t, c, g) {
+    const ROLES = [
+      ["you", "You", (n) => n.kind === "gate"],
+      ["research", "Research", (n) => /^(Explore|general-purpose)$/.test(n.type ?? "")],
+      ["tests", "Test writer", (n) => /test-writer/.test(n.type ?? "")],
+      ["impl", "Implementer", (n) => /implementer/.test(n.type ?? "") || /^slice-/.test(n.id)],
+      ["review", "Reviewers", (n) => /reviewer/.test(n.type ?? "")],
+      ["approver", "Approver", (n) => /approver/.test(n.type ?? "") || /^appr-/.test(n.id)],
+    ];
+    const roleOf = (n) => (ROLES.find(([, , f]) => f(n)) ?? ROLES[1])[0];
+    const LW = 108, CW = 128, NH = 32, NG = 6, GAP = 20, PAD = 10;
+    // Columns keep their order; within a column, nodes of the same role stack.
+    const rows = {}, colX = [];
+    let x = LW + PAD;
+    g.columns.forEach((col, ci) => { colX[ci] = x; x += CW + GAP; });
+    const W = x + PAD;
+    const stackMax = {};
+    g.columns.forEach((col) => {
+      const per = {};
+      col.nodes.forEach((n) => { const r = roleOf(n); per[r] = (per[r] ?? 0) + 1; });
+      for (const [r, k] of Object.entries(per)) stackMax[r] = Math.max(stackMax[r] ?? 0, k);
+    });
+    let y = 0;
+    const rowY = {};
+    const rowEls = [];
+    ROLES.forEach(([id, label], i) => {
+      if (!stackMax[id]) return;
+      const h = stackMax[id] * (NH + NG) + 12;
+      rowY[id] = y;
+      rowEls.push(div().absolute().left(0).top(y).w(W).h(h).bg(alpha(t.foreground, i % 2 ? "06" : "02")).border_b(1).border_color(alpha(t.border, "66")),
+        div().absolute().left(PAD).top(y + h / 2 - 8).w(LW - PAD).text_size(11).font_semibold().text_color(t.muted).child(label));
+      rows[id] = h;
+      y += h;
+    });
+    const H = y;
+    const pos = {};
+    g.columns.forEach((col, ci) => {
+      const k = {};
+      col.nodes.forEach((n) => {
+        const r = roleOf(n), i = k[r] = (k[r] ?? -1) + 1;
+        pos[n.id] = { x: colX[ci], y: rowY[r] + 6 + i * (NH + NG), w: CW, h: NH, col: ci, n };
+      });
+    });
+    // Stage separators.
+    const seps = [];
+    g.columns.forEach((col, ci) => {
+      if (ci && col.lane !== g.columns[ci - 1].lane) seps.push(div().absolute().left(colX[ci] - GAP / 2).top(0).w(1).h(H).bg(alpha(t.border, "cc")),
+        div().absolute().left(colX[ci] - GAP / 2 + 4).top(2).text_size(9.5).text_color(t.dim).child(col.lane_label));
+    });
+    const near = this.near(g);
+    return this.canvas(t, "lanes", W, H, [...rowEls, ...seps, ...this.edges(t, c, g, pos, W, H, { labels: false }),
+      ...Object.values(pos).map((p) => this.nodeBox(t, c, p.n, p.x, p.y, p.w, p.h, near))]);
+  }
+
+  // ---- Loop: the factory as a fixed diagram; counters and the live step light up.
+  graphLoop(t, c, g) {
+    const s = this.snap, nodes = g.columns.flatMap((col) => col.nodes);
+    const count = (f) => nodes.filter((n) => n.kind === "agent" && n.status !== "pending" && f(n)).length;
+    const live = (f) => nodes.some((n) => n.status === "running" && f(n));
+    const typ = (re) => (n) => re.test(n.type ?? "");
+    const ph = Object.fromEntries(s.phases.map((p) => [p.id, p.status]));
+    const rounds = s.rounds.length, last = [...s.rounds].reverse().find((r) => r.decision);
+    const steps = [
+      { id: "spec", label: "Spec", sub: "you + research", x: 0, y: 0, st: ph.spec },
+      { id: "design", label: "Design", sub: `critique ×${count(typ(/architecture-reviewer|api-reviewer/))}`, x: 1, y: 0, st: ph.design },
+      { id: "plan", label: "Plan", sub: `${s.slices.length} slices`, x: 2, y: 0, st: ph.plan },
+      { id: "impl", label: "Implementer", sub: `${s.slices_done}/${s.slices.length} slices · ${count(typ(/implementer/))} runs`, x: 3, y: 0, st: live(typ(/implementer/)) ? "running" : ph.build, f: typ(/implementer/) },
+      { id: "tests", label: "Test writer", sub: `${count(typ(/test-writer/))} run`, x: 3, y: 1, st: live(typ(/test-writer/)) ? "running" : count(typ(/test-writer/)) ? "done" : "pending", f: typ(/test-writer/) },
+      { id: "rev", label: "Reviewers", sub: `${count(typ(/reviewer/)) - count(typ(/architecture-reviewer|api-reviewer/)) + (count(typ(/reviewer/)) ? 0 : 0)} runs · ${rounds} rounds`, x: 4, y: 0, st: live(typ(/reviewer/)) ? "running" : ph.review === "pending" ? "pending" : "done", f: typ(/reviewer/) },
+      { id: "appr", label: "Approver", sub: last ? `round ${last.n}: ${last.decision}` : "—", x: 5, y: 0, st: live(typ(/approver/)) ? "running" : count(typ(/approver/)) ? "done" : "pending", f: typ(/approver/) },
+      { id: "learn", label: "Learn", sub: "you promote", x: 6, y: 0, st: ph.learn },
+    ];
+    const BW = 150, BH = 52, GX = 60, GY = 70, PAD = 16;
+    const P = {};
+    steps.forEach((st) => { P[st.id] = { x: PAD + st.x * (BW + GX), y: PAD + 22 + st.y * (BH + GY) }; });
+    const W = PAD * 2 + 7 * BW + 6 * GX, H = PAD * 2 + 22 + 2 * BH + GY + 40;
+    const els = [];
+    const line = (pb, color) => els.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(pb.build(), color)));
+    const arrow = (x, y, color, dir = "right") => line(PathBuilder.fill().add_polygon(dir === "right" ? [[x, y], [x - 7, y - 4], [x - 7, y + 4]]
+      : dir === "up" ? [[x, y], [x - 4, y + 7], [x + 4, y + 7]] : [[x, y], [x - 4, y - 7], [x + 4, y - 7]], true), color);
+    const lab = (x, y, text, col) => els.push(div().absolute().left(x - 50).top(y - 9).w(100).flex().justify_center()
+      .child(div().px(5).h(16).rounded(4).bg(t.chrome).border(1).border_color(col ?? t.border).text_size(9.5).text_color(col ?? t.dim).flex().items_center().child(text)));
+    const fwd = (a, b, text) => {
+      const x1 = P[a].x + BW, y = P[a].y + BH / 2, x2 = P[b].x;
+      const col = alpha(t.muted, "aa");
+      line(PathBuilder.stroke(1.4).move_to(x1, y).line_to(x2, y), col); arrow(x2, y, col);
+      if (text) lab((x1 + x2) / 2, y, text);
+    };
+    fwd("spec", "design", "spec.md"); fwd("design", "plan", "design.md"); fwd("plan", "impl", "plan.md");
+    fwd("impl", "rev", "diff"); fwd("rev", "appr", "findings"); fwd("appr", "learn", "DONE");
+    // impl ↔ test writer
+    { const x = P.impl.x + BW / 2, col = alpha(t.muted, "aa");
+      line(PathBuilder.stroke(1.4).move_to(x - 20, P.impl.y + BH).line_to(x - 20, P.tests.y), col); arrow(x - 20, P.tests.y, col, "down");
+      line(PathBuilder.stroke(1.4).move_to(x + 20, P.tests.y).line_to(x + 20, P.impl.y + BH), col); arrow(x + 20, P.impl.y + BH, col, "up");
+      lab(x - 20, (P.impl.y + BH + P.tests.y) / 2 - 10, "contracts"); lab(x + 20, (P.impl.y + BH + P.tests.y) / 2 + 12, "tests"); }
+    // FIX loop: approver → implementer, below.
+    { const fixes = s.rounds.filter((r) => r.decision === "FIX").length;
+      const col = fixes ? c.FIX : alpha(t.muted, "66");
+      const x1 = P.appr.x + BW / 2, x2 = P.impl.x + BW - 10, y0 = P.appr.y + BH, yb = P.tests.y + BH / 2;
+      line(PathBuilder.stroke(fixes ? 2 : 1.2).move_to(x1, y0).cubic_bezier_to(x2, P.impl.y + BH, x1, yb + 40, x2, yb + 40), col);
+      arrow(x2, P.impl.y + BH, col, "up");
+      lab((x1 + x2) / 2 + 40, yb + 18, `FIX ×${fixes} · fix brief`, col);
+      const esc = s.rounds.filter((r) => r.decision === "ESCALATE").length;
+      if (esc) lab(P.appr.x + BW / 2, P.appr.y - 14, `ESCALATE ×${esc} → you`, c.ESCALATE); }
+    // Gates above spec/design/plan.
+    ["spec", "design", "plan"].forEach((id) => {
+      const st = s.phases.find((p) => p.id === id);
+      const col = st.status === "waiting" ? c.waiting : st.gate === "approved" ? c.done : t.dim;
+      els.push(div().absolute().left(P[id].x + BW - 46).top(P[id].y - 20).px(6).h(16).rounded(8).border(1).border_color(col)
+        .text_size(9.5).text_color(col).flex().items_center().child(st.status === "waiting" ? "you: waiting" : st.gate === "approved" ? "you ✓" : "you"));
+    });
+    for (const st of steps) {
+      const col = this.statusCol(t, c, st.st);
+      const p = P[st.id];
+      els.push(v_flex().id(`lp-${st.id}`).absolute().left(p.x).top(p.y).w(BW).h(BH).px(10).justify_center().gap(2).rounded(10)
+        .bg(st.st === "pending" ? t.chrome : alpha(col, "22")).border(st.st === "running" || st.st === "active" || st.st === "waiting" ? 2 : 1).border_color(col)
+        .cursor_pointer().hover((x) => x.bg(alpha(col, "38")))
+        .tooltip("Show these agents in Flow")
+        .on_click((_e, cx) => { this.gview = "flow"; const n = st.f && nodes.filter(st.f).pop(); this.focus = n?.id ?? null; cx.notify(); })
+        .child(h_flex().gap(6).items_center()
+          .child(st.st === "running" ? div().w(12).frames(SPIN, 90).text_color(col) : div().w(12).text_size(11).text_color(col).child(st.st === "pending" ? "○" : st.st === "done" ? "✓" : "●"))
+          .child(div().text_size(12.5).font_semibold().text_color(st.st === "pending" ? t.muted : t.foreground).child(st.label)))
+        .child(div().pl(18).truncate().text_size(10.5).text_color(t.dim).child(st.sub)));
+    }
+    return this.canvas(t, "loop", W, H, els);
   }
 
   agentList(t, c) {

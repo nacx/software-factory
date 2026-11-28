@@ -444,7 +444,7 @@ def build_graph(phases, agents, slices, rounds, evs, st):
         return c
 
     def node(c, nid, label, kind, status, agent=None, sub=None):
-        n = {"id": nid, "label": label, "kind": kind, "status": status, "sub": sub}
+        n = {"id": nid, "label": label, "kind": kind, "status": status, "sub": sub, "stage": c["lane_label"]}
         if agent:
             n.update(type=agent.get("type"), role=agent.get("role"), report=agent.get("report"),
                      transcript=agent.get("transcript"), started=agent.get("started"), ended=agent.get("ended"))
