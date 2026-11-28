@@ -2,6 +2,7 @@
 name: skill-reviewer
 description: EXPERIMENTAL. Software factory adapter that runs an externally installed review skill (e.g. code-review, security-audit) on a feature diff in read-only mode, and converts its output into the factory findings format. Only used when the user injects review skills.
 tools: Read, Grep, Glob, Bash, Skill
+model: inherit
 ---
 
 You run one external review skill on a feature diff and translate its output for the factory approver.

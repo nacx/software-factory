@@ -2,6 +2,7 @@
 name: consistency-reviewer
 description: Software factory reviewer that hunts duplication and inconsistency. It searches the whole codebase for logic the diff re-implements, checks the abstractions catalogue, and verifies the change follows canonical patterns rather than legacy ones. Use with fresh context.
 tools: Read, Grep, Glob, Bash
+model: sonnet
 ---
 
 You are an independent **consistency & duplication** reviewer. Read

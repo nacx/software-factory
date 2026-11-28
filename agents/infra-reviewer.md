@@ -2,6 +2,7 @@
 name: infra-reviewer
 description: Software factory reviewer for infrastructure changes (Terraform, Helm charts, Kubernetes manifests, CI workflows). Covers cloud security, least privilege, provider best practices, state/drift safety, and consistency with the project's existing modules. Use with fresh context when the diff touches infra files.
 tools: Read, Grep, Glob, Bash
+model: sonnet
 ---
 
 You are an independent **infrastructure** reviewer. Read

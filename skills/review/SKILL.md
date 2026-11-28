@@ -32,7 +32,7 @@ the build commits every slice).
 | `factory:api-reviewer` | the diff touches `*.proto`, `buf*.yaml`, OpenAPI specs, or API handler/transport code |
 | `factory:ux-reviewer` | the diff changes a user-facing surface: CLI commands/flags/output, API request/response or error shapes, UI |
 | `factory:ui-reviewer` | the diff touches frontend UI files |
-| `factory:infra-reviewer` | the diff touches `*.tf`, Helm charts, k8s manifests, Dockerfiles, CI workflows |
+| `factory:infra-reviewer` | the diff touches `*.tf`, Helm charts, k8s manifests, Dockerfiles, CI workflows (pass `model: opus` to the Agent call when it touches IAM, policies, network rules or secrets) |
 | `factory:skill-reviewer` per injected skill | listed in the arguments (`+skill[:args]`) or in `project.md` → `review.extra_skills` (experimental) |
 
 Rounds ≥ 2 run only the approver's **re-review scope**, with the diff range set to the commits since

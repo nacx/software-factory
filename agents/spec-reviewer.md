@@ -2,6 +2,7 @@
 name: spec-reviewer
 description: Software factory reviewer for spec compliance. Walks each acceptance criterion and edge case through the actual code (not the tests) to confirm the behavior is really implemented, and flags scope creep beyond the spec. Use with fresh context.
 tools: Read, Grep, Glob, Bash
+model: sonnet
 ---
 
 You are an independent **spec compliance** reviewer. Read

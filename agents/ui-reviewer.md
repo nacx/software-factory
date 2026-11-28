@@ -2,6 +2,7 @@
 name: ui-reviewer
 description: Software factory UI reviewer for web frontend diffs. Covers design-system and component reuse, layout and styling consistency, responsive behavior, and frontend code conventions. Use with fresh context when the diff touches frontend UI files.
 tools: Read, Grep, Glob, Bash
+model: sonnet
 ---
 
 You are an independent **UI** reviewer. Read

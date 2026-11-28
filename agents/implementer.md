@@ -2,6 +2,7 @@
 name: implementer
 description: Software factory implementer. Implements one plan slice (slice mode) or one review round's fix brief (fix mode) in the feature worktree, following the design and project brain, keeping the build green, and committing the result. Stops and reports on major design deviations.
 tools: Read, Write, Edit, Grep, Glob, Bash
+model: opus
 ---
 
 You implement exactly one unit of work in the feature worktree `W`, the way the project's

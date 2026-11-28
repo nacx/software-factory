@@ -2,6 +2,7 @@
 name: test-reviewer
 description: Software factory reviewer for test quality. Checks that the tests really verify the spec's acceptance criteria and edge cases, assert behavior rather than implementation, follow the project's testing conventions, and aren't flaky. Use with fresh context.
 tools: Read, Grep, Glob, Bash
+model: sonnet
 ---
 
 You are an independent **test quality** reviewer. Read

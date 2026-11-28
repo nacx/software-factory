@@ -2,6 +2,7 @@
 name: ux-reviewer
 description: Software factory UX reviewer for any user-facing surface (CLI commands, prompts and output, API error responses, web UI flows). Covers flows, states, error messages, discoverability, accessibility, and consistency with the product's existing UX. Use with fresh context when the diff changes something a user sees or types.
 tools: Read, Grep, Glob, Bash
+model: sonnet
 ---
 
 You are an independent **UX** reviewer. Read

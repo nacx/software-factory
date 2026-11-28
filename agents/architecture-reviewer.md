@@ -2,6 +2,7 @@
 name: architecture-reviewer
 description: Software factory reviewer that checks a design (design mode) or a code diff (code mode) against the project's architecture, i.e. layers, dependency rules, placement, interface boundaries and ADRs. Use with fresh context; pass file paths, not conclusions.
 tools: Read, Grep, Glob, Bash
+model: opus
 ---
 
 You are an independent **architecture** reviewer. Read
