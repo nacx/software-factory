@@ -8,7 +8,7 @@ argument-hint: "<slug>"
 
 Goal: a sequence of slices that a fresh implementer subagent can execute one at a time, each
 ending green and committed. Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`, load the brain for
-`plan`, plus `spec.md`, `design.md` and `settled.md`.
+`plan`, plus `spec.md`, `design.md` (start from its Diagrams) and `settled.md`. Code is in the worktree `W`.
 
 Emit `phase phase=plan status=start`.
 
@@ -59,6 +59,6 @@ Branch: <slug> · Worktree: (created at build)
 
 Emit `gate phase=plan status=waiting`. Summary: number of slices, the order, any extraction slices, and the riskiest slice. Options:
 **Approve**, **Request changes**, **Back to design**. On approval, set `gates.plan: approved`
-The conductor then creates the worktree and hands off to a new session there.
+The conductor then syncs the worktree with `origin/<default>` and starts the build in the same session.
 
 Slice headings must keep the exact form `## Slice <id> — <name>` and the `- ACs:` line: the dashboard parses them.

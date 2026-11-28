@@ -51,4 +51,4 @@ merge with existing entries, and remove anything the new lesson supersedes. Mark
 ## 4. Close
 
 Set `phase: done`, then report what was promoted and where, plus the branch, the commits and the review
-summary. Remind the user that opening the PR is up to them; the worktree can be removed later with `git wtd <branch>`.
+summary. Remind the user that opening the PR is up to them; the worktree can be removed later with `git wtd <branch>`. Other features may be promoting learnings at the same time: re-read each brain file right before editing it and make targeted edits.

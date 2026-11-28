@@ -11,13 +11,23 @@ A feature lives in `FEATURE=$BRAIN/features/<slug>/`. The brain always lives in 
 
 | Phases | Code is read/written in |
 |--------|-------------------------|
-| onboard, spec, design, plan | `MAIN_ROOT` (read-only), which must pass preflight |
-| build, review, learn | the feature worktree (`state.md` → `worktree`), never `MAIN_ROOT` |
+| onboard | `MAIN_ROOT` (read-only), which must pass preflight |
+| every feature phase (spec → learn) | the feature worktree `W` (`state.md` → `worktree`), never `MAIN_ROOT` |
 
-## Preflight (main checkout freshness)
+The worktree is created as soon as the slug is agreed, so every feature phase runs in a session inside
+`W`. Point every `Explore`/reviewer subagent at `W` explicitly (absolute path) as the code root.
 
-Onboarding, spec, design and plan read the main checkout, and `git wta` branches from its HEAD, so it
-must be on the default branch, clean, and up to date with `origin`.
+**Parallel features.** Several features can be in flight at once, each in its own worktree and session.
+Feature files are per slug, so they never collide. The few shared brain files a feature may write
+(`decisions/` at the design gate, the brain files the learn phase promotes into) can be written by
+another feature's session at the same time: name ADRs `<slug>-<short-title>.md` (no global numbering),
+and re-read a brain file right before editing it, with small targeted edits rather than whole-file rewrites.
+
+## Preflight (main checkout freshness, onboarding only)
+
+Onboarding analyzes the main checkout, so it must be on the default branch, clean, and up to date with
+`origin`. Features don't need this: `factory.py worktree` branches from `origin/<default>` after a
+fetch, whatever state the main checkout is in.
 Run `python3 $F preflight` (it fetches first). Exit 0 means OK. Exit 3 prints the problems as JSON:
 
 - If **only "behind"** is reported and `can_ff` is true, offer to fast-forward (`python3 $F preflight --ff`).
@@ -26,7 +36,9 @@ Run `python3 $F preflight` (it fetches first). Exit 0 means OK. Exit 3 prints th
   when onboarding), because the analysis then reflects a non-default state.
 - Never stash, switch branches or reset on the user's behalf.
 
-Skip preflight when resuming a feature that is already in build/review/learn: those phases use the worktree.
+The feature equivalent is `python3 $F sync <slug> [--ff]`, run after the plan gate: it checks whether
+the worktree branch is behind `origin/<default>` and fast-forwards it when that's safe (no commits of
+its own yet, clean).
 
 ## Loading the brain (what each phase reads)
 
@@ -54,8 +66,8 @@ size: small | medium | large
 phase: spec | design | plan | build | review | learn | done
 gates: { spec: pending, design: pending, plan: pending }   # pending | approved
 branch: <slug>
-base: <default-branch commit the worktree was created from>
-worktree: <absolute path or empty>
+base: <origin/<default> commit the worktree was created from (updated by sync before build)>
+worktree: <absolute path; set when the feature is created>
 slice: <current slice id or empty>
 review_round: 0
 max_rounds: 10
@@ -91,10 +103,11 @@ Event emission is best-effort: never let a failing `event` call stop the phase.
 
 - **Bind** the current session to the feature as soon as the slug is known:
   `python3 $F session <slug> ${CLAUDE_SESSION_ID}`. This turns on the hooks that record agent activity.
-- **Handoff to the worktree.** After the plan gate, the conductor creates the worktree and writes
-  `FEATURE/handoff.md`: the context a fresh session needs that is *not* already in the artifacts,
-  i.e. the user's preferences and tone, decisions still in flight, anything surprising seen so far,
-  and what to do first. Then it continues in a **new session started in the worktree**.
+- **Handoff to the worktree.** As soon as the slug is agreed, the conductor creates the worktree,
+  writes `FEATURE/handoff.md` (the source, and anything the user already said that isn't in an
+  artifact yet: preferences, constraints, tone, what to do first), and continues in a **new session
+  started in the worktree**. Keep `handoff.md` current whenever a session ends mid-feature, so the
+  next session (after a crash, a `/clear` or a context reset) can pick up from it.
 - **Resuming from a worktree.** A session that starts inside a feature worktree is detected by the
   `SessionStart` hook, which binds it and injects the slug. `/factory:feature` with no arguments inside a
   worktree resumes that feature. Read `handoff.md` before anything else when resuming.
@@ -105,7 +118,8 @@ Event emission is best-effort: never let a failing `event` call stop the phase.
 - `python3 $F herdr dashboard <slug>` opens (or reuses) the live dashboard tab for the feature in the
   current space, without stealing focus.
 - `python3 $F herdr open-worktree <slug>` opens the feature worktree as a Herdr space (nested under the
-  repo's space), starts `claude "/factory:feature <slug>"` there, and moves the dashboard into that space.
+  repo's space), starts `claude "/factory:feature <slug>"` there, and opens the dashboard in that space.
+  One space per feature, so parallel features sit side by side under the repo.
 
 Outside Herdr, skip all of this silently and print the equivalent commands for the user instead.
 

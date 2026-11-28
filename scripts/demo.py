@@ -81,7 +81,7 @@ w("plan.md", """
 ## Expected-failing tracker
 """)
 w("settled.md", "- [spec] Never push to the remote — user owns their repo.\n- [design] Flux and Argo only in v1.\n")
-w("handoff.md", "# Handoff\nThe user prefers terse CLI output. Start with slice 0.\n")
+w("handoff.md", "# Handoff\nSource: free-text idea. The user prefers terse CLI output. Run the spec phase.\n")
 w("implementation-notes.md", "- [slice 1] Detector checks `clusters/` before `apps/` — Flux repos often have both.\n")
 w("learnings-inbox.md", "- [review] [project] CLI commands must support --yes — evidence: UX-1 raised in round 1\n")
 
@@ -160,6 +160,8 @@ def agent(start, end, role, typ, report=True, transcript=True):
            transcript=str(tr) if transcript else None)
 
 
+ev(0, "note", text="worktree created")
+ev(0, "handoff", to="worktree")
 ev(0, "session", session_id="demo", terminal=None, source="startup")
 ev(0, "phase", phase="spec", status="start")
 agent(1, 3, "spec: explore touched areas", "Explore")
@@ -170,7 +172,7 @@ agent(21, 24, "design critique: architecture", "factory:architecture-reviewer")
 ev(25, "gate", phase="design", status="waiting"); ev(30, "gate", phase="design", status="approved")
 ev(30, "phase", phase="plan", status="start")
 ev(33, "gate", phase="plan", status="waiting"); ev(35, "gate", phase="plan", status="approved")
-ev(36, "handoff", to="worktree")
+ev(36, "note", text="base synced with origin/main")
 ev(37, "phase", phase="build", status="start")
 for i, (sid, name, a, b) in enumerate([("0", "Contracts", 37, 41), ("E1", "Extract RepoWriter", 47, 52),
                                        ("1", "Detect repo layout", 52, 58), ("2", "Write manifests", 58, 64),

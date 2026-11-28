@@ -24,6 +24,10 @@ Code mode adds the worktree path and the diff range.
    the design missed, or an unwarranted one?
 5. **ADRs and promoted learnings**: nothing contradicts them.
 6. *Design mode:* every AC maps to a component; the contracts are concrete enough to write tests against.
+   The **Diagrams** are present (architecture/placement, interfaces, interactions), valid Mermaid, and
+   agree with the text: same components, interfaces, method names and dependency directions. An arrow
+   that breaks a dependency rule, or a diagram contradicting the contracts, is **major**; a missing
+   required diagram is **major**.
 7. *Code mode:* the code matches `design.md`. Deviations are listed in `implementation-notes.md`
    and are architecturally sound.
 

@@ -23,7 +23,7 @@ Emit `phase phase=spec status=start` (see the protocol's Events).
 
 ## 2. Ground it in the code (lightly)
 
-Launch one `Explore` subagent (medium): "Which existing areas does <feature> touch? Is there any
+Launch one `Explore` subagent (medium), rooted at the feature worktree `W` (`state.md` → `worktree`): "Which existing areas does <feature> touch? Is there any
 existing behavior that overlaps it or that it changes? Return conclusions and `file:line` evidence."
 This is just enough to ask informed questions and catch "this already half exists". Design happens later.
 

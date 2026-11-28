@@ -25,8 +25,10 @@ Inject extra review skills for a round: `/factory:review <slug> +code-review:med
 
 ## Herdr
 
-Inside Herdr the factory opens a live dashboard tab per feature, and opens the feature worktree as a
-nested space running the build session. Try the dashboard with mock data:
+Each feature gets its own git worktree (`~/src/git-worktrees/<repo>-<slug>`, branched from
+`origin/<default>`) as soon as its slug is agreed, and every phase runs in a session there, so you can
+run several features in parallel. Inside Herdr each feature worktree opens as a space nested under the
+repo, with a live dashboard tab. Try the dashboard with mock data:
 
 ```
 python3 scripts/demo.py /tmp/factory-demo   # prints the feature dir

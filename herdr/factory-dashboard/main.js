@@ -572,7 +572,7 @@ export default class FactoryDashboard extends View {
         case "agent_start": return `agent started (${e.agent_type})`;
         case "agent_stop": return `agent finished (${e.agent_type})`;
         case "session": return `session ${e.source ?? "bound"}${e.terminal ? " in " + e.terminal : ""}`;
-        case "handoff": return `handed off to the worktree session`;
+        case "handoff": return `worktree session opened`;
         default: return `${e.type}${e.text ? ": " + e.text : ""}`;
       }
     };

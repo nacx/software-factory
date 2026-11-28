@@ -2,7 +2,9 @@
 """Software factory helper (stdlib only).
 
   paths [brain|global|all]             storage locations (brain is shared by all worktrees)
-  preflight [--ff]                     main checkout: on default branch, clean, up to date with origin
+  preflight [--ff]                     main checkout: on default branch, clean, up to date with origin (onboarding)
+  worktree <slug> [--branch b] [--reuse]  fetch, then create the feature worktree from origin/<default>
+  sync <slug> [--ff]                   is the feature worktree behind origin/<default>? fast-forward if safe
   event <slug> <type> [k=v ...]        append an event to the feature's events.jsonl
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
   feature-for-cwd                      print the slug whose worktree is the current worktree
@@ -96,8 +98,8 @@ def default_branch(main):
 
 
 def cmd_preflight(args):
-    """Checks the MAIN checkout (where onboarding/spec/design/plan read code and
-    where `git wta` branches from). Exit 0 = ok, 3 = problems (see JSON)."""
+    """Checks the MAIN checkout, which onboarding analyzes. Features don't need it: they
+    branch from origin/<default> in their own worktree. Exit 0 = ok, 3 = problems (see JSON)."""
     p = need_paths()
     main = p["MAIN_ROOT"]
     out = {"main_root": main, "problems": []}
@@ -138,6 +140,83 @@ def cmd_preflight(args):
     out["ok"] = not [x for x in out["problems"] if not x.startswith("git fetch")]
     print(json.dumps(out, indent=2))
     sys.exit(0 if out["ok"] else 3)
+
+
+# ---------------------------------------------------------------- worktrees
+
+def worktree_base():
+    return Path(os.environ.get("FACTORY_WORKTREE_BASE", Path.home() / "src" / "git-worktrees"))
+
+
+def base_ref(main):
+    """origin/<default> after a fetch; the local default branch (or HEAD) without a remote."""
+    if git("remote", "get-url", "origin", cwd=main).returncode == 0:
+        fetched = git("fetch", "--quiet", "origin", cwd=main).returncode == 0
+        db = default_branch(main)
+        if db:
+            return f"origin/{db}", db, fetched
+    for b in ("main", "master"):
+        if git("rev-parse", "--verify", "--quiet", f"refs/heads/{b}", cwd=main).returncode == 0:
+            return b, b, False
+    return "HEAD", None, False
+
+
+def cmd_worktree(args):
+    """Creates the feature worktree as soon as the slug is known, at the `git wta` location
+    (<base>/<repo>-<branch>), branched from origin/<default> rather than the main checkout's
+    HEAD: features run in parallel and the main checkout can be in any state."""
+    p = need_paths()
+    main, slug = p["MAIN_ROOT"], args[0]
+    branch = args[args.index("--branch") + 1] if "--branch" in args else slug
+    wt = worktree_base() / f"{p['REPO']}-{branch}"
+    ref, db, fetched = base_ref(main)
+    out = {"branch": branch, "worktree": str(wt), "base_ref": ref, "default_branch": db, "fetched": fetched}
+    listed = git("worktree", "list", "--porcelain", cwd=main).stdout
+    wt_exists = f"worktree {wt}\n" in listed + "\n" or wt.exists()
+    br_exists = git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=main).returncode == 0
+    if wt_exists or br_exists:
+        out["exists"] = {"worktree": wt_exists, "branch": br_exists}
+        if "--reuse" not in args:
+            print(json.dumps(out, indent=2))
+            sys.exit(3)
+        if not wt_exists:
+            r = git("worktree", "add", str(wt), branch, cwd=main)
+            if r.returncode != 0:
+                sys.exit(f"error: git worktree add: {r.stderr.strip()}")
+        out["reused"] = True
+    else:
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        r = git("worktree", "add", "--no-track", "-b", branch, str(wt), ref, cwd=main)
+        if r.returncode != 0:
+            sys.exit(f"error: git worktree add: {r.stderr.strip()}")
+    out["base"] = git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip()
+    print(json.dumps(out, indent=2))
+
+
+def cmd_sync(args):
+    """Before build: the worktree branch was cut when the feature started and origin may have
+    moved during spec/design/plan. Fast-forwards only when the branch has no commits of its own
+    and the worktree is clean. Exit 0 = up to date (or fast-forwarded), 3 = behind (see JSON)."""
+    fdir = feature_dir(args[0])
+    wt = read_state(fdir).get("worktree")
+    if not wt or not Path(wt).is_dir():
+        sys.exit("error: state.md has no existing worktree")
+    ref, _db, fetched = base_ref(wt)
+    r = git("rev-list", "--left-right", "--count", f"HEAD...{ref}", cwd=wt)
+    ahead, behind = (int(x) for x in r.stdout.split()) if r.returncode == 0 else (0, 0)
+    dirty = [l for l in git("status", "--porcelain", cwd=wt).stdout.splitlines() if l.strip()]
+    out = {"worktree": wt, "base_ref": ref, "fetched": fetched, "ahead": ahead, "behind": behind,
+           "dirty": len(dirty), "can_ff": behind > 0 and ahead == 0 and not dirty}
+    if "--ff" in args and out["can_ff"]:
+        m = git("merge", "--ff-only", ref, cwd=wt)
+        out["fast_forwarded"] = m.returncode == 0
+        if m.returncode == 0:
+            out["behind"] = 0
+            out["base"] = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+        else:
+            out["ff_error"] = m.stderr.strip()
+    print(json.dumps(out, indent=2))
+    sys.exit(0 if out["behind"] == 0 else 3)
 
 
 # ---------------------------------------------------------------- events
@@ -373,8 +452,12 @@ def read_events(fdir):
 
 
 def build_agents(evs):
-    agents, by_tool, pending = {}, {}, []
+    """One entry per subagent. agent_link (tool_use_id -> agent_id) is authoritative;
+    start/stop events are matched by agent_id, in whatever order they arrive. Only a launch
+    still unlinked (a foreground agent, linked when its tool call returns) is paired with an
+    unclaimed agent_start of the same type, oldest first."""
     ctx = {"phase": "spec", "round": 0, "after_verdict": False}
+    launches, links, starts, stops = [], {}, {}, {}
     for e in evs:
         t = e["type"]
         if t == "phase" and e.get("status") in ("start", "back"):
@@ -384,42 +467,40 @@ def build_agents(evs):
         elif t == "verdict":
             ctx = {**ctx, "after_verdict": True}
         if t == "agent_launch":
-            a = {"id": None, "role": e.get("role") or "", "type": e.get("agent_type"), "status": "running",
-                 "started": e["ts"], "ended": None, "report": None, "transcript": None, "ctx": dict(ctx)}
-            by_tool[e.get("tool_use_id")] = a
-            pending.append(a)
-        elif t == "agent_start":
-            a = next((x for x in pending if x["id"] is None and x["type"] == e.get("agent_type")), None)
-            if a is None:
-                a = {"id": None, "role": e.get("agent_type"), "type": e.get("agent_type"), "status": "running",
-                     "started": e["ts"], "ended": None, "report": None, "transcript": None, "ctx": dict(ctx)}
-            a["id"] = e.get("agent_id")
-            agents[a["id"]] = a
-        elif t == "agent_link":
-            a = by_tool.get(e.get("tool_use_id"))
-            aid = e.get("agent_id")
-            if a and aid:
-                if aid in agents and agents[aid] is not a:  # FIFO type-match guessed wrong: merge
-                    other = agents[aid]
-                    other["role"] = a["role"] or other["role"]
-                    a["id"] = "dup"
-                    a["status"] = "merged"
-                else:
-                    a["id"] = aid
-                    agents[aid] = a
-        elif t == "agent_stop":
-            a = agents.get(e.get("agent_id"))
-            if a is None:
-                a = {"id": e.get("agent_id"), "role": e.get("agent_type"), "type": e.get("agent_type"),
-                     "started": None, "ctx": dict(ctx)}
-                agents[a["id"]] = a
-            a.update(status="done", ended=e["ts"], report=e.get("report"), transcript=e.get("transcript"))
-    seen, out = set(), []
-    for a in pending + list(agents.values()):
-        if id(a) in seen or a.get("status") == "merged":
+            launches.append({"tool": e.get("tool_use_id"), "role": e.get("role") or "",
+                             "type": e.get("agent_type"), "started": e["ts"], "ctx": dict(ctx)})
+        elif t == "agent_link" and e.get("agent_id"):
+            links[e.get("tool_use_id")] = e["agent_id"]
+        elif t == "agent_start" and e.get("agent_id"):
+            starts.setdefault(e["agent_id"], {"ts": e["ts"], "type": e.get("agent_type"), "ctx": dict(ctx)})
+        elif t == "agent_stop" and e.get("agent_id"):
+            stops[e["agent_id"]] = {**e, "ctx": dict(ctx)}
+
+    claimed = {links[l["tool"]] for l in launches if l["tool"] in links}
+    out = []
+    for l in launches:
+        aid = links.get(l["tool"])
+        if aid is None:  # not linked yet: pair with the oldest unclaimed start of its type
+            aid = next((a for a, st in starts.items() if a not in claimed and st["type"] == l["type"]), None)
+            if aid:
+                claimed.add(aid)
+        stop = stops.get(aid) if aid else None
+        out.append({"id": aid, "role": l["role"], "type": l["type"],
+                    "status": "done" if stop else "running", "started": l["started"],
+                    "ended": stop["ts"] if stop else None, "report": stop.get("report") if stop else None,
+                    "transcript": stop.get("transcript") if stop else None, "ctx": l["ctx"]})
+    # Agents with no launch in this feature's log (e.g. started before the session was bound).
+    for aid in [a for a in list(starts) + list(stops) if a not in claimed]:
+        if aid in claimed:
             continue
-        seen.add(id(a))
-        out.append(a)
+        claimed.add(aid)
+        st, stop = starts.get(aid), stops.get(aid)
+        typ = (st or {}).get("type") or (stop or {}).get("agent_type")
+        out.append({"id": aid, "role": typ, "type": typ, "status": "done" if stop else "running",
+                    "started": st["ts"] if st else None, "ended": stop["ts"] if stop else None,
+                    "report": stop.get("report") if stop else None,
+                    "transcript": stop.get("transcript") if stop else None,
+                    "ctx": (st or stop)["ctx"]})
     return out
 
 
@@ -626,7 +707,7 @@ def cmd_snapshot(args):
             nxt = "Round 1 reviewers."
     else:
         nxt = {"spec": "Spec interview → spec gate", "design": "Investigation → design → architecture critique → gate",
-               "plan": "Slicing → plan gate → worktree handoff", "learn": "Triage learnings with you"}.get(phase, "")
+               "plan": "Slicing → plan gate → sync base → build", "learn": "Triage learnings with you"}.get(phase, "")
 
     artifacts = [{"name": n, "path": str(Path(fdir) / n)} for n in
                  ("state.md", "handoff.md", "spec.md", "design.md", "plan.md", "settled.md",
@@ -788,7 +869,7 @@ def cmd_herdr(args):
             sys.exit("error: state.md has no existing worktree")
         install_mod()
         meta = herdr_meta(fdir)
-        # Retire the dashboard in the old (main checkout) space; it reopens in the worktree's space.
+        # Retire the dashboard in the starting space; it reopens in the worktree's space.
         if meta.get("dashboard_tab") and herdr_tab_exists(meta["dashboard_tab"]):
             herdr_do("tab.close", id=meta["dashboard_tab"], confirmed=True)
         meta.pop("dashboard_tab", None)
@@ -815,7 +896,8 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     cmd, args = sys.argv[1], sys.argv[2:]
-    fn = {"paths": cmd_paths, "preflight": cmd_preflight, "event": cmd_event, "session": cmd_session,
+    fn = {"paths": cmd_paths, "preflight": cmd_preflight, "worktree": cmd_worktree,
+          "sync": cmd_sync, "event": cmd_event, "session": cmd_session,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
           "transcript": cmd_transcript, "herdr": cmd_herdr}.get(cmd)
     if not fn:

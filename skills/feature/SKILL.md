@@ -1,6 +1,6 @@
 ---
 name: feature
-description: Start or resume a feature in the software factory. Conducts the full lifecycle (spec → design → plan → build → review → learn) with human gates, a fresh session in a git worktree for build onwards, and a live Herdr dashboard when running in Herdr. Use when the user wants to build a feature with the factory, passes a GitHub issue, an RFC/doc path or a free-text feature idea, or wants to resume/check status of a factory feature.
+description: Start or resume a feature in the software factory. Creates the feature's git worktree as soon as the slug is agreed and runs the whole lifecycle (spec → design → plan → build → review → learn) in a session there, with human gates and a live Herdr dashboard when running in Herdr, so several features can progress in parallel. Use when the user wants to build a feature with the factory, passes a GitHub issue, an RFC/doc path or a free-text feature idea, or wants to resume/check status of a factory feature.
 argument-hint: "<idea | #issue | issue-url | path/to/doc.md | slug to resume | status>"
 ---
 
@@ -20,69 +20,92 @@ than ~50 commits behind `origin/<default>`, suggest `/factory:onboard refresh` (
 
 - Empty, and `IN_WORKTREE=true` → `python3 $F feature-for-cwd`. If it prints a slug, **resume** that feature.
 - `status`, or empty in the main checkout → list `BRAIN/features/*/state.md` (slug, title, phase, gates,
-  updated) and ask which one to resume, or start a new one.
+  worktree, updated): several can be in flight at once. Ask which one to resume, or start a new one.
 - Matches an existing slug → **resume**.
 - `#123`, or a GitHub issue URL → source is the issue.
 - An existing file path → source is the doc/RFC.
 - Anything else → free-text idea.
 
-**Resume** = read `state.md`, then `handoff.md` if present, then continue at `phase`.
+**Resume** = §4 when inside the feature's worktree; from anywhere else, re-open the worktree session (§3 step 5).
 
-## 3. Preflight
+## 3. New feature: slug → worktree → hand off
 
-For a new feature, or when resuming in spec/design/plan, run the protocol's **preflight** on the main
-checkout and resolve it with the user before doing anything else. Skip it when resuming in build/review/learn.
+Every feature lives in its own worktree **from the start**, so any number of features can be specced,
+designed and built in parallel without touching each other's files or the main checkout. The main
+checkout is never read or changed by a feature, so it needs no preflight (only onboarding does).
 
-## 4. New feature
+1. Propose a short kebab-case slug (≤ 4 words) and title, and confirm them with the user. Don't start
+   the spec interview yet: it happens in the worktree session.
+2. `python3 $F worktree <slug>` (add `--branch <b>` if the user wants another branch name). It fetches
+   and creates `~/src/git-worktrees/<REPO>-<branch>` (the `git wta` location) on a new branch cut from
+   `origin/<default>`, so the main checkout's branch and dirty state don't matter. Exit 3 means the
+   branch or worktree already exists: ask whether to reuse it (`--reuse`) or pick another slug.
+   Mention it if `fetched` is false (offline: the base is the last fetched state).
+3. Create `FEATURE/` with `state.md` (per the protocol: `phase: spec`, `branch`, `worktree`, `base` from
+   the command's output), and empty `settled.md` and `learnings-inbox.md`. Emit `note text="worktree created"`.
+4. Write `FEATURE/handoff.md`: the source (issue/doc/idea verbatim), and anything the user already said
+   about scope, preferences or constraints. First step: "Run the spec phase."
+5. Continue in a **new session in the worktree** (don't bind this session to the feature: it stays
+   free to start other features):
+   - In Herdr: `python3 $F herdr open-worktree <slug>`. It opens the worktree as a space nested under the
+     repo, starts `claude "/factory:feature <slug>"` there, and opens the dashboard in that space.
+   - Outside Herdr: print `cd <worktree> && claude "/factory:feature <slug>"` (add
+     `--plugin-dir <plugin root>` when the plugin isn't installed but loaded from its checkout).
 
-1. Propose a short kebab-case slug (≤ 4 words) and title, then confirm with the user (combine this with
-   the first spec question when possible to save a round-trip).
-2. Create `FEATURE/` with `state.md` (per the protocol), and empty `settled.md` and `learnings-inbox.md`.
+   Tell the user in one line where the feature continues, then **stop**. This session is free to start
+   another feature.
+
+If the user runs `/factory:feature <slug>` for an existing feature from the main checkout, don't resume
+it there: re-open its worktree session (step 5) instead.
+
+## 4. Resume in the worktree
+
+When the conductor runs inside the feature's worktree (`IN_WORKTREE=true`, and `feature-for-cwd`
+matches the slug), read `state.md`, then `handoff.md`, then continue at `phase`.
 
 ## 5. Bind the session and open the dashboard
 
-Every time the conductor runs (new or resumed):
+Every time the conductor runs in the worktree session (new or resumed):
 1. `python3 $F session <slug> ${CLAUDE_SESSION_ID}`
-2. If `python3 $F herdr detect` succeeds: `python3 $F herdr dashboard <slug>` and tell the user in one line
-   that the live dashboard is in the "factory: <slug>" tab. Outside Herdr, say nothing about it.
+2. If `python3 $F herdr detect` succeeds: `python3 $F herdr dashboard <slug>` (it reuses an existing
+   tab) and tell the user in one line that the live dashboard is in the "factory: <slug>" tab. Outside
+   Herdr, say nothing about it.
 
 ## 6. Run the phases
 
 Invoke each phase skill with the slug as the argument, and update `state.md` and emit `phase` events
 between phases:
 
-| phase | skill | runs in | ends with |
-|-------|-------|---------|-----------|
-| spec | `factory:spec` | main checkout | gate approved |
-| design | `factory:design` | main checkout | gate approved |
-| plan | `factory:plan` | main checkout | gate approved → **handoff** (§7) |
-| build | `factory:build` | worktree session | all slices green and committed |
-| review | `factory:review` | worktree session | approver verdict DONE, or ESCALATE handled with the user |
-| learn | `factory:learn` | worktree session | inbox triaged |
+All phases run in the worktree session and read/write code only in the worktree `W`.
+
+| phase | skill | ends with |
+|-------|-------|-----------|
+| spec | `factory:spec` | gate approved |
+| design | `factory:design` | gate approved |
+| plan | `factory:plan` | gate approved → **sync the base** (§7) |
+| build | `factory:build` | all slices green and committed |
+| review | `factory:review` | approver verdict DONE, or ESCALATE handled with the user |
+| learn | `factory:learn` | inbox triaged |
 
 Back-transitions: if a phase reports that a previous artifact is wrong (spec ambiguity found in
 design, design deviation found in build, ESCALATE from review), set `phase` back, emit
 `phase status=back reason=...`, record why in the log and `settled.md`, and re-enter that phase.
-Downstream artifacts are then revised, not rewritten from scratch. Going back to spec/design from the
-worktree session is fine: the brain and artifacts are shared, and the code being explored is now the
-worktree's (which includes the slices built so far).
+Downstream artifacts are then revised, not rewritten from scratch. When going back from build/review, the code
+being explored includes the slices built so far.
 
-## 7. Worktree and handoff (after the plan gate)
+## 7. Sync the base (after the plan gate, before build)
 
-1. Re-run preflight (the default branch may have moved during spec/design/plan). Offer to fast-forward if needed.
-2. From `MAIN_ROOT`: `git wta <branch>` (branch defaults to the slug). It creates
-   `~/src/git-worktrees/<REPO>-<branch>`. If the branch or worktree already exists, ask whether to reuse it.
-   If `git wta` is unavailable, fall back to `git worktree add -b <branch> ../<REPO>-<branch>` and say so.
-3. Record `worktree` (absolute path), `base` (`git -C <worktree> rev-parse HEAD`) and `phase: build` in `state.md`.
-4. Write `FEATURE/handoff.md` (see the protocol): what the next session must know that isn't in the
-   artifacts, and the first step ("Run the build loop: slice 0 is …").
-5. Continue in a **new session in the worktree**:
-   - In Herdr: `python3 $F herdr open-worktree <slug>`. It opens the worktree as a space nested under the
-     repo, starts `claude "/factory:feature <slug>"` there, and moves the dashboard into that space.
-     Tell the user where to go, then **stop**: this session's part is done.
-   - Outside Herdr: tell the user to run
-     `cd <worktree> && claude "/factory:feature <slug>"` and stop. (Add `--plugin-dir <plugin root>` when
-     the plugin isn't installed but loaded from its checkout.)
+The branch was cut when the feature started, and `origin/<default>` may have moved during
+spec/design/plan. Nothing is committed on the branch before build, so it can still fast-forward:
+
+1. `python3 $F sync <slug>`. Exit 0: up to date.
+2. Exit 3 with `can_ff: true`: run `python3 $F sync <slug> --ff`, record the new `base` in `state.md`,
+   and log it. If the incoming commits touch paths the design names (`git diff --stat <old>..<new>`),
+   tell the user and ask whether the design still holds before building.
+3. Exit 3 with `can_ff: false` (the worktree is dirty or has commits): show it and ask the user. Never
+   rebase, reset or stash on their behalf.
+
+Then set `phase: build` and continue with the build skill in this same session.
 
 ## 8. Finish
 
