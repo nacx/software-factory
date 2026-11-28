@@ -1,0 +1,59 @@
+---
+name: plan
+description: Software factory plan phase. Turns an approved design into plan.md, made of a contracts slice (interfaces, types, stubs) followed by thin vertical slices, each independently testable and committed separately. Normally invoked by factory:feature.
+argument-hint: "<slug>"
+---
+
+# Plan phase
+
+Goal: a sequence of slices that a fresh implementer subagent can execute one at a time, each
+ending green and committed. Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`, load the brain for
+`plan`, plus `spec.md`, `design.md` and `settled.md`.
+
+## Slicing rules
+
+- **Slice 0: contracts.** Interfaces, types, API schemas, stubs that compile and return
+  "not implemented", and wiring/registration skeletons. No behavior. After slice 0 the acceptance-test
+  writer can compile its tests against these contracts (the tests fail, as they should).
+- **Extraction slices come next**, if the design has any **Extract** decisions: create the shared
+  abstraction and migrate the existing call sites with **no behavior change** (existing tests must stay
+  green). Keeping refactors separate from features keeps reviews honest.
+- **Slices 1..n: thin vertical slices.** Each delivers one or more ACs end to end and turns specific
+  acceptance tests green. Order them by dependency first, then by risk (riskiest early).
+- Target ≤ ~400 changed lines per slice (excluding generated code). Split anything bigger.
+- Every slice leaves the build green, including lint. Acceptance tests for not-yet-built ACs may fail
+  but must compile. Record them as "expected failing" until their slice is done.
+
+## Write `FEATURE/plan.md`
+
+```markdown
+# Plan: <Title>
+Branch: <slug> · Worktree: (created at build)
+
+## Slice 0 — Contracts
+- Goal:
+- Files: create `…`, modify `…`
+- Done when: <build + lint commands from project.md> pass
+
+## Slice E1 — Extract <abstraction>   (if any)
+- Goal / Files / Existing call sites migrated:
+- Done when: existing tests green, no behavior change
+
+## Slice 1 — <name>
+- ACs: AC-1, AC-3
+- Files: …
+- Reuse: <abstractions from design's reuse analysis>
+- Unit tests to add: …
+- Acceptance tests to turn green: <by AC>
+- Done when: <commands>
+- Depends on: 0
+
+## Expected-failing tracker
+| AC | Turned green in slice |
+```
+
+## Gate
+
+Summary: number of slices, the order, any extraction slices, and the riskiest slice. Options:
+**Approve**, **Request changes**, **Back to design**. On approval, set `gates.plan: approved`
+and `phase: build`. The conductor then creates the worktree.

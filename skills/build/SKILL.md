@@ -1,0 +1,42 @@
+---
+name: build
+description: Software factory build loop. Runs the approved plan in the feature worktree: contracts slice, then acceptance tests written independently from the spec, then each slice by a fresh implementer, keeping the build green with one commit per slice and escalating major design deviations. Normally invoked by factory:feature.
+argument-hint: "<slug>"
+---
+
+# Build loop
+
+Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Load `state.md` (worktree `W`, current `slice`)
+and `plan.md`. This skill orchestrates; agents do the work. Keep your own context lean: read the
+reports, not the diffs.
+
+## Sequence
+
+1. **Slice 0 (contracts)**: launch `factory:implementer` in slice mode for slice 0.
+2. **Acceptance tests**: launch `factory:test-writer` with the paths to the spec, design, brain, `W` and the
+   slice-0 sha. Its prompt must not include anything about how the feature will be implemented beyond
+   `design.md`. If it reports an AC that can't be tested as written, that's a **spec problem**: go back
+   to the spec gate with the user.
+3. **Extraction slices (E1…), then slices 1…n**, in plan order: launch a **new** `factory:implementer`
+   per slice. Pass the paths only. Continuity between slices comes from `implementation-notes.md`, not
+   from your conversation.
+
+After each agent finishes:
+- Verify its claims cheaply: `git -C W log -1 --stat`, and re-run the slice's "done when" commands. If they
+  aren't green, relaunch the implementer once with the failure output; if it's still red, escalate to the user.
+- Update `plan.md` → expected-failing tracker, and `state.md` (`slice`, log).
+- Say one line to the user: `slice 2/5 ✓ <name> — <sha>, AC-2 green`.
+
+## Deviations
+
+On `DEVIATION`: show the user the problem and the implementer's options (`AskUserQuestion`,
+recommendation first). Then either:
+- **Adjust locally**: record the decision in `settled.md` and relaunch the slice with it.
+- **Back to design**: tell the conductor to re-enter design. The design and plan are revised, and slices
+  already done stay unless the revision invalidates them.
+
+## Done
+
+When every slice is committed and every acceptance test passes, run the full toolchain once
+(build, lint, all tests). If it's green, set `phase: review`. If it's red, fix it via an implementer in fix mode,
+with a brief built from the failure output.

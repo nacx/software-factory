@@ -1,0 +1,13 @@
+{
+  "name": "software-factory",
+  "owner": {
+    "name": "nacx"
+  },
+  "plugins": [
+    {
+      "name": "factory",
+      "source": "./",
+      "description": "End-to-end feature factory that honors established architectures."
+    }
+  ]
+}

@@ -1,0 +1,106 @@
+# Software Factory — Design
+
+Living record of how the factory works and why. Update it whenever a decision changes.
+
+## Goals
+
+Drive a feature end-to-end — spec → design → plan → build → test → review → learn — on a
+codebase with an established architecture, so that every change:
+
+- honors the existing architecture and dependency rules,
+- follows the project's conventions and best practices,
+- is interface-oriented, reuses existing abstractions, and extracts new ones where reuse pays off,
+- avoids duplication,
+- and feeds what was learned back into a brain that the next feature reads.
+
+## Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| D1 | Packaged as a Claude Code **plugin** named `factory` (skills are `/factory:<skill>`). | Install once per project, versioned, updated centrally. |
+| D2 | **Two brains**: project brain at `<main-checkout>/.factory/`, global brain at `~/.software-factory/` (override with `SOFTWARE_FACTORY_HOME`). | Project knowledge stays with the project; cross-project lessons carry over. |
+| D3 | Project brain is **private**: excluded via `.git/info/exclude`, never `.gitignore`. | Personal use for now, no footprint in the repo. To share it later, move the line to `.gitignore` or commit it. |
+| D4 | Brain path is resolved from `git rev-parse --git-common-dir` (`scripts/factory-paths.sh`). | Features are built in `git wta` worktrees (`~/src/git-worktrees/<repo>-<branch>`), where an ignored `.factory/` does not exist. |
+| D5 | **Gates**: the human approves spec, design and plan. Build → test → review → fix runs autonomously. | Humans decide *what* and *how*; the factory executes. |
+| D6 | **Acceptance tests are written by a separate agent from the spec and design interfaces, before implementation**, and that agent never sees the implementation. The implementer adds unit tests. | Tests must encode the spec, not mirror the code. |
+| D7 | **Review = parallel fresh-context reviewers + an approver.** The approver dedupes and classifies findings and returns DONE / FIX / ESCALATE. | Independent reads avoid anchoring; a single arbiter avoids endless nitpicking. |
+| D8 | Up to **10** review→fix rounds before escalating. The approver **escalates early on oscillation** (the same finding reappears after being "fixed" twice). | Lets the loop run on its own while catching fixes that go in circles. |
+| D9 | Git: `git wta <feature-branch>` creates one worktree per feature, with one commit per plan slice. Opening a PR is left to the human. | Isolation, and a reviewable history. |
+| D10 | Spec inputs: free text (interview), GitHub issues (`gh`), existing docs/RFCs (path). | Matches how features arrive. |
+| D11 | Stack packs ship with the plugin: Go, Rust, Terraform, TypeScript. | Stack-specific conventions, review checklists and toolchain commands. |
+| D13 | Spec format is **adaptive**: lean (problem, goals and non-goals, behavior, Given/When/Then ACs, edge cases) for small and medium features, full PRD for large ones. | Effort scales with risk. |
+| D14 | Design = **one recommendation + rejected alternatives**, with a mandatory reuse analysis (reuse/extend/extract/new) and an architecture-compliance table. A fresh-context `architecture-reviewer` critiques it before the gate. | Catches architecture violations before any code exists. |
+| D15 | Plan = **slice 0 contracts → extraction slices (no behavior change) → thin vertical slices**, ≤ ~400 lines each, one commit per slice. | The test writer compiles against slice 0; refactors stay separate from features. |
+| D16 | Feature branch defaults to the slug; the worktree is created by `git wta` after the plan gate. | |
+| D17 | Reviewers are **factory agents by default**: architecture, consistency/duplication, practices, security, test quality and spec compliance always run; UX runs for any user-facing surface (CLI, API, UI); UI for frontend diffs; infra for Terraform, Helm, k8s and CI. External review skills can be injected on demand (`+code-review:medium` or `project.md → review.extra_skills`) via the experimental `skill-reviewer` adapter. | Self-contained and predictable; skills stay optional. |
+| D18 | All reviewers emit one **findings format** (blocking/major/minor + where/rule/evidence/fix): `reference/findings-format.md`. | So the approver can merge, dedupe and verify findings. |
+| D19 | All agents **inherit** the session model. | Quality first; revisit if cost hurts. |
+| D20 | Build deviations: **minor** ones are logged to `implementation-notes.md` and the build continues; **major** ones (contract, placement, reuse, acceptance tests, user-visible behavior) stop the build and go back to the human. | Autonomy for local adjustments; humans own design changes. |
+| D21 | The spec reviewer does **not** see `design.md`. | Judges against what was asked, not what was planned. |
+| D12 | **The brain is read-only during a feature.** Phases append *candidate* learnings to the feature's `learnings-inbox.md`; the human promotes them in the learn phase. | Keeps one session's quirks out of the brain. |
+
+## Phase flow
+
+```
+[1 SPEC] → [2 DESIGN] → [3 PLAN] → [4 BUILD LOOP] → [5 REVIEW LOOP] → [6 LEARN]
+   gate        gate        gate     per slice:          reviewers ∥         human
+                  ▲                 impl → tests        → approver          promotes
+                  │                 → green → commit       │                learnings
+                  └── design deviation (escalate) ─┘   FIX ─┘ back to build
+                                                       ESCALATE → human
+```
+
+## Roles and context boundaries
+
+| Role | Runs as | Sees | Does NOT see |
+|------|---------|------|--------------|
+| Spec / Design / Plan | main session | human, brain, codebase | — |
+| Acceptance-test writer | subagent | spec, design (interfaces), brain, test conventions | implementation |
+| Implementer | subagent, one per slice | design, its plan slice, brain, `implementation-notes.md`, the tests it must turn green | other slices' reasoning |
+| Reviewers (security, ux, ui, practices, consistency/duplication, architecture) | parallel subagents with fresh context | spec, design, diff, brain, their stack checklist, settled decisions | implementer reasoning, other reviewers |
+| Approver | subagent | acceptance criteria, all findings, test/lint results, prior rounds' verdicts | — |
+| Fixer | implementer subagent | approver's blocking list, design, brain | non-blocking noise |
+
+Re-review rounds run only the reviewers that raised blocking findings, plus consistency, against the
+diff since the previous round.
+
+## Storage layout
+
+```
+<main-checkout>/.factory/              project brain (private)
+  project.md                           stacks, toolchain commands, CI checks, repo map
+  architecture.md                      layers, boundaries, dependency rules, extension recipes
+  conventions.md                       how code is written here, with exemplar files; legacy to NOT imitate
+  abstractions.md                      catalogue of reusable interfaces/components
+  learnings.md                         promoted lessons from past features
+  decisions/NNNN-*.md                  ADRs
+  features/<slug>/
+    state.md                           phase, gate status, round, worktree path (resume point)
+    spec.md  design.md  plan.md
+    implementation-notes.md            decisions/deviations carried between slices
+    review/round-N/<reviewer>.md       raw findings
+    review/round-N/verdict.md          approver output
+    learnings-inbox.md                 candidate learnings
+
+~/.software-factory/                   global brain
+  learnings.md                         cross-project lessons, tagged by stack
+```
+
+## Components
+
+| Kind | Name | Purpose |
+|------|------|---------|
+| skill | `onboard` | build/refresh the project brain |
+| skill | `feature` | conductor: start/resume a feature, owns state.md, creates the worktree |
+| skill | `spec`, `design`, `plan` | the gated phases |
+| skill | `build` | slice 0 → test-writer → slices, one commit each |
+| skill | `review` | parallel reviewers → approver → fix loop (≤10 rounds) |
+| skill | `learn` | promote learnings to the project/global brain |
+| agent | `test-writer`, `implementer` | build workers |
+| agent | `architecture-`, `consistency-`, `practices-`, `security-`, `infra-`, `test-`, `spec-`, `ux-`, `ui-reviewer` | reviewers |
+| agent | `skill-reviewer` | adapter for injected skills (experimental) |
+| agent | `approver` | verdict DONE / FIX / ESCALATE |
+| ref | `reference/protocol.md`, `reference/findings-format.md` | shared rules |
+| ref | `stacks/{go,rust,typescript,terraform}.md` | stack packs |
+
+Status: v0.1, all drafted, not yet dogfooded.
