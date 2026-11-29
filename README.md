@@ -146,7 +146,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the design and decision log.
 A 30-second walkthrough of the dashboard on the demo feature: the Run view, the design preview, the
 three graph layouts, agents and timeline.
 
-[▶ Watch the dashboard tour (MP4, 30 s)](docs/images/dashboard-tour.mp4)
+https://github.com/user-attachments/assets/46a7504f-9995-435e-a6d8-2bfea6f5586e
 
 ## License
 
