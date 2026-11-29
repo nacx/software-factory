@@ -24,7 +24,8 @@ Give every agent a `description` like `slice 2: write manifests` or `acceptance 
    per slice. Pass the paths only. Continuity between slices comes from `implementation-notes.md`, not
    from your conversation.
 
-After each agent finishes:
+After each agent finishes (run `python3 $F status <slug>` first; never report an agent as running
+without it — see protocol → "Agent state is read, never remembered"):
 - Verify its claims cheaply: `git -C W log -1 --stat`, and re-run the slice's "done when" commands. If they
   aren't green, relaunch the implementer once with the failure output; if it's still red, escalate to the user.
 - Update `plan.md` → expected-failing tracker, and `state.md` (`slice`, log).
@@ -43,5 +44,5 @@ recommendation first). Then either:
 ## Done
 
 When every slice is committed and every acceptance test passes, run the full toolchain once
-(build, lint, all tests). If it's green, set `phase: review`. If it's red, fix it via an implementer in fix mode,
+(build, lint, all tests). If it's green, set `phase: review` and invoke `factory:review` in the same turn. If it's red, fix it via an implementer in fix mode,
 with a brief built from the failure output.

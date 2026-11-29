@@ -61,7 +61,8 @@ it there: re-open its worktree session (step 5) instead.
 ## 4. Resume in the worktree
 
 When the conductor runs inside the feature's worktree (`IN_WORKTREE=true`, and `feature-for-cwd`
-matches the slug), read `state.md`, then `handoff.md`, then continue at `phase`.
+matches the slug), read `state.md`, then `handoff.md`, run `python3 $F status <slug>` (what is really
+running, and the next action), then continue at `phase`.
 
 ## 5. Bind the session and open the dashboard
 
@@ -72,6 +73,10 @@ Every time the conductor runs in the worktree session (new or resumed):
    Herdr, say nothing about it.
 
 ## 6. Run the phases
+
+Between phases, never end the turn to ask whether to continue: a transition is one action (protocol →
+"Never stall between steps"). Before ending any turn, run `python3 $F status <slug>`; end it only when
+an agent is running, a question is open with the human, or the feature is done.
 
 Invoke each phase skill with the slug as the argument, and update `state.md` and emit `phase` events
 between phases:

@@ -21,8 +21,15 @@ function ago(iso) {
 }
 function dur(a, b) {
   if (!a || !b) return "";
-  const s = Math.round((Date.parse(b) - Date.parse(a)) / 1000);
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+  return secs((Date.parse(b) - Date.parse(a)) / 1000);
+}
+function secs(n) {
+  if (n == null) return "";
+  n = Math.max(0, Math.round(n));
+  if (n < 60) return `${n}s`;
+  if (n < 3600) return `${Math.floor(n / 60)}m${String(n % 60).padStart(2, "0")}s`;
+  const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60);
+  return h < 24 ? `${h}h${String(m).padStart(2, "0")}m` : `${Math.floor(h / 24)}d${h % 24}h`;
 }
 function hhmm(iso) {
   try { return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); } catch { return ""; }
@@ -40,6 +47,7 @@ export default class FactoryDashboard extends View {
     this.gscroll = ScrollHandle.new();
     this.autoscroll = true;
     this.lastCols = 0;
+    this.tlAll = true;        // timeline: every event, or milestones only
     this.load(cx);
     if (checking()) return;
     cx.timer.every(2000, (cx) => this.load(cx));
@@ -126,7 +134,7 @@ export default class FactoryDashboard extends View {
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(div().text_size(15).font_semibold().text_color(t.foreground).truncate().child(st.title || st.slug || "feature"))
         .child(div().text_size(11).text_color(t.dim).truncate()
-          .child(`${st.slug ?? ""} · ${st.size ?? "?"} · branch ${st.branch ?? "—"}${st.worktree ? " · " + st.worktree.replace(/^.*\//, "") : ""}`)))
+          .child(`${st.slug ?? ""} · ${st.size ?? "?"} · branch ${st.branch ?? "—"}${st.worktree ? " · " + st.worktree.replace(/^.*\//, "") : ""}${s.durations?.total ? " · " + secs(s.durations.total) + (st.phase === "done" ? " total" : " so far") : ""}`)))
       .when(Boolean(status), (el) => el.child(div().id("jump").flex_none().px(10).h(26).rounded(6).border(1).border_color(scol)
         .flex().items_center().gap(6).cursor_pointer().hover((x) => x.bg(t.hover))
         .tooltip("Focus the Claude session running this feature")
@@ -156,7 +164,8 @@ export default class FactoryDashboard extends View {
           .flex().items_center().justify_center().text_size(12).font_semibold().text_color(t.foreground)
           .child(live ? div().frames(SPIN, 90).text_color(col) : div().child(p.status === "done" ? "✓" : p.status === "waiting" ? "!" : "·")))
         .child(div().text_size(12).font_semibold().text_color(p.status === "pending" ? t.dim : t.foreground).child(PHASE_LABEL[p.id]))
-        .child(div().text_size(10.5).text_color(p.status === "waiting" ? c.waiting : t.dim).truncate().child(extra(p) || " "));
+        .child(div().text_size(10.5).text_color(p.status === "waiting" ? c.waiting : t.dim).truncate().child(extra(p) || " "))
+        .child(div().text_size(10.5).font_family("monospace").text_color(t.muted).child(s.durations?.phases?.[p.id] ? secs(s.durations.phases[p.id].wall) : " "));
     };
     const parts = [];
     s.phases.forEach((p, i) => {
@@ -164,6 +173,22 @@ export default class FactoryDashboard extends View {
       parts.push(node(p));
     });
     return this.card(t, "pipeline").child(h_flex().items_center().children(parts));
+  }
+
+  durations(t, c) {
+    const d = this.snap.durations;
+    if (!d?.total) return null;
+    const max = Math.max(1, ...Object.values(d.phases).map((p) => p.wall));
+    const rows = Object.entries(d.phases).map(([id, p]) => h_flex().id(`dur-${id}`).gap(10).items_center()
+      .child(div().w(56).text_size(12).text_color(t.foreground).child(PHASE_LABEL[id]))
+      .child(div().w(64).text_right().text_size(12).font_family("monospace").text_color(p.active ? c.active : t.foreground).child(secs(p.wall)))
+      .child(div().w(220).flex_none().h(8).rounded(4).bg(alpha(t.border, "66"))
+        .child(div().h(8).rounded(4).bg(p.active ? c.active : c.done).w(Math.max(3, Math.round((p.wall / max) * 220)))))
+      .child(div().w(210).text_size(11).text_color(t.dim).truncate()
+        .child(`agents ${secs(p.agents)} · waiting on you ${secs(p.human)}`)));
+    return this.card(t, "durations")
+      .child(this.title(t, "Durations", `${secs(d.total)} ${this.snap.state.phase === "done" ? "total" : "so far"} · since ${hhmm(d.start)}`))
+      .children(rows);
   }
 
   now(t, c) {
@@ -318,7 +343,7 @@ export default class FactoryDashboard extends View {
   edges(t, c, g, pos, W, H, opts = {}) {
     const els = [], labels = new Map(), sel = this.focus;
     const byCol = {};
-    for (const [id, p] of Object.entries(pos)) (byCol[p.col] ??= []).push(p);
+    for (const [id, p] of Object.entries(pos)) if (!p.n.side) (byCol[p.col] ??= []).push(p);
     const fan = new Set(); // (source, target column) pairs drawn as one trunk + bracket
     const brackets = new Map();
     const layer = (path, color) => els.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(path, color)));
@@ -330,7 +355,15 @@ export default class FactoryDashboard extends View {
       const pending = b.n.status === "pending";
       const color = hot ? t.accent : live ? c.active : alpha(t.muted, sel ? "40" : pending ? "66" : "99");
       const wid = hot || live ? 2 : 1.2;
-      const many = opts.bracket && byCol[b.col].length > 2 && a.col !== b.col;
+      if (e.side) { // anchor ↔ side box: down on the left, back up on the right
+        const out = Boolean(b.n.side), sp = out ? b : a, an = out ? a : b;
+        const x = out ? sp.x + 12 : sp.x + sp.w - 12, top = an.y + an.h, bot = sp.y;
+        const sc = hot ? t.accent : sp.n.status === "running" ? c.active : alpha(t.muted, sel ? "40" : "88");
+        layer(PathBuilder.stroke(hot ? 2 : 1).dash_array([3, 3]).move_to(x, top).line_to(x, bot).build(), sc);
+        layer(PathBuilder.fill().add_polygon(out ? [[x, bot], [x - 4, bot - 7], [x + 4, bot - 7]] : [[x, top], [x - 4, top + 7], [x + 4, top + 7]], true).build(), sc);
+        continue;
+      }
+      const many = opts.bracket && (byCol[b.col]?.length ?? 0) > 2 && a.col !== b.col;
       const y1 = a.y + a.h / 2;
       let x2 = b.x, y2 = b.y + b.h / 2;
       if (many) {
@@ -383,14 +416,20 @@ export default class FactoryDashboard extends View {
 
   // ---- Flow: one column per stage, left → right; stage bands on top; auto-scrolls to the live end.
   graphFlow(t, c, g) {
-    const CW = 160, GAP = 58, NH = 46, NG = 10, BAND = 22, HEAD = 20, PAD = 14;
-    const tallest = Math.max(...g.columns.map((col) => col.nodes.length));
-    const H = BAND + HEAD + tallest * (NH + NG) + PAD + 20;
+    const CW = 160, GAP = 58, NH = 46, NG = 10, BAND = 22, HEAD = 20, PAD = 14, SH = 30, SGAP = 26;
+    const main = (col) => col.nodes.filter((n) => !n.side), sides = (col) => col.nodes.filter((n) => n.side);
+    const tallest = Math.max(...g.columns.map((col) => main(col).length));
+    let H = BAND + HEAD + tallest * (NH + NG) + PAD + 20;
     const pos = {}, bands = [];
     g.columns.forEach((col, ci) => {
       const x = PAD + 16 + ci * (CW + GAP);
-      const y0 = BAND + HEAD + ((tallest - col.nodes.length) * (NH + NG)) / 2;
-      col.nodes.forEach((n, ni) => { pos[n.id] = { x, y: y0 + ni * (NH + NG), w: CW, h: NH, col: ci, n }; });
+      const m = main(col);
+      const y0 = BAND + HEAD + ((tallest - m.length) * (NH + NG)) / 2;
+      m.forEach((n, ni) => { pos[n.id] = { x, y: y0 + ni * (NH + NG), w: CW, h: NH, col: ci, n }; });
+      // Research/helper agents: at the side of (below) the step they ran during.
+      let ys = y0 + m.length * (NH + NG) - NG + SGAP;
+      sides(col).forEach((n) => { pos[n.id] = { x: x + 14, y: ys, w: CW - 28, h: SH, col: ci, n }; ys += SH + NG; });
+      H = Math.max(H, ys + PAD);
       const last = bands[bands.length - 1];
       if (last && last.lane === col.lane) { last.x2 = x + CW; last.label = col.lane_label; }
       else bands.push({ lane: col.lane, label: col.lane_label, x1: x, x2: x + CW });
@@ -427,7 +466,8 @@ export default class FactoryDashboard extends View {
       ["review", "Reviewers", (n) => /reviewer/.test(n.type ?? "")],
       ["approver", "Approver", (n) => /approver/.test(n.type ?? "") || /^appr-/.test(n.id)],
     ];
-    const roleOf = (n) => (ROLES.find(([, , f]) => f(n)) ?? ROLES[1])[0];
+    ROLES.push(["side", "At the side", (n) => Boolean(n.side)]);
+    const roleOf = (n) => (n.side ? "side" : (ROLES.find(([, , f]) => f(n)) ?? ROLES[1])[0]);
     const LW = 108, CW = 128, NH = 32, NG = 6, GAP = 20, PAD = 10;
     // Columns keep their order; within a column, nodes of the same role stack.
     const rows = {}, colX = [];
@@ -500,14 +540,14 @@ export default class FactoryDashboard extends View {
       : dir === "up" ? [[x, y], [x - 4, y + 7], [x + 4, y + 7]] : [[x, y], [x - 4, y - 7], [x + 4, y - 7]], true), color);
     const lab = (x, y, text, col) => els.push(div().absolute().left(x - 50).top(y - 9).w(100).flex().justify_center()
       .child(div().px(5).h(16).rounded(4).bg(t.chrome).border(1).border_color(col ?? t.border).text_size(9.5).text_color(col ?? t.dim).flex().items_center().child(text)));
-    const fwd = (a, b, text) => {
+    const fwd = (a, b, text, hot) => {
       const x1 = P[a].x + BW, y = P[a].y + BH / 2, x2 = P[b].x;
-      const col = alpha(t.muted, "aa");
-      line(PathBuilder.stroke(1.4).move_to(x1, y).line_to(x2, y), col); arrow(x2, y, col);
+      const col = hot ?? alpha(t.muted, "aa");
+      line(PathBuilder.stroke(hot ? 2 : 1.4).move_to(x1, y).line_to(x2, y), col); arrow(x2, y, col);
       if (text) lab((x1 + x2) / 2, y, text);
     };
     fwd("spec", "design", "spec.md"); fwd("design", "plan", "design.md"); fwd("plan", "impl", "plan.md");
-    fwd("impl", "rev", "diff"); fwd("rev", "appr", "findings"); fwd("appr", "learn", "DONE");
+    fwd("impl", "rev", "diff"); fwd("rev", "appr", "findings"); fwd("appr", "learn", "DONE", last?.decision === "DONE" ? c.DONE : undefined);
     // impl ↔ test writer
     { const x = P.impl.x + BW / 2, col = alpha(t.muted, "aa");
       line(PathBuilder.stroke(1.4).move_to(x - 20, P.impl.y + BH).line_to(x - 20, P.tests.y), col); arrow(x - 20, P.tests.y, col, "down");
@@ -515,9 +555,12 @@ export default class FactoryDashboard extends View {
       lab(x - 20, (P.impl.y + BH + P.tests.y) / 2 - 10, "contracts"); lab(x + 20, (P.impl.y + BH + P.tests.y) / 2 + 12, "tests"); }
     // FIX loop: approver → implementer, below.
     { const fixes = s.rounds.filter((r) => r.decision === "FIX").length;
-      const col = fixes ? c.FIX : alpha(t.muted, "66");
+      // Highlight the loop only while it is the live path: the latest verdict is FIX. Once the
+      // approver says DONE (or escalates), it goes back to a plain arrow; the count stays as history.
+      const looping = last?.decision === "FIX";
+      const col = looping ? c.FIX : alpha(t.muted, fixes ? "aa" : "66");
       const x1 = P.appr.x + BW / 2, x2 = P.impl.x + BW - 10, y0 = P.appr.y + BH, yb = P.tests.y + BH / 2;
-      line(PathBuilder.stroke(fixes ? 2 : 1.2).move_to(x1, y0).cubic_bezier_to(x2, P.impl.y + BH, x1, yb + 40, x2, yb + 40), col);
+      line(PathBuilder.stroke(looping ? 2 : 1.2).move_to(x1, y0).cubic_bezier_to(x2, P.impl.y + BH, x1, yb + 40, x2, yb + 40), col);
       arrow(x2, P.impl.y + BH, col, "up");
       lab((x1 + x2) / 2 + 40, yb + 18, `FIX ×${fixes} · fix brief`, col);
       const esc = s.rounds.filter((r) => r.decision === "ESCALATE").length;
@@ -552,7 +595,8 @@ export default class FactoryDashboard extends View {
       .children(list.map((a, i) => h_flex().id(`ag-${i}`).gap(10).items_center().px(6).py(4).rounded(6).hover((x) => x.bg(t.hover))
         .child(a.status === "running" ? div().w(14).frames(SPIN, 90).text_color(c.active) : div().w(14).text_color(c.done).child("✓"))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(a.role || a.type || "agent"))
-        .child(div().w(150).truncate().text_size(11).text_color(t.dim).child((a.type ?? "").replace(/^factory:/, "")))
+        .child(div().w(150).truncate().text_size(11).text_color(t.dim).child(`${(a.type ?? "").replace(/^factory:/, "")} · ${a.ctx?.phase ?? ""}${a.ctx?.round ? " r" + a.ctx.round : ""}`))
+        .child(div().w(84).text_right().text_size(11).font_family("monospace").text_color(t.dim).child(a.started || a.ended ? hhmm(a.started || a.ended) : ""))
         .child(div().w(60).text_right().text_size(11).text_color(t.dim).child(a.status === "running" ? ago(a.started) : dur(a.started, a.ended)))
         .child(h_flex().w(120).justify_end().gap(10)
           .when(Boolean(a.report), (el) => el.child(this.link(t, `rep-${i}`, "report", (cx) => this.show(`${a.role || a.type} — report`, a.report, cx))))
@@ -560,7 +604,8 @@ export default class FactoryDashboard extends View {
   }
 
   timeline(t) {
-    const evs = [...this.snap.events].reverse().filter((e) => !["agent_link"].includes(e.type));
+    const all = this.snap.events.filter((e) => e.type !== "agent_link");
+    const noise = new Set(["agent_start", "agent_stop", "session"]);
     const label = (e) => {
       switch (e.type) {
         case "phase": return `${e.phase}: ${e.status}${e.reason ? " — " + e.reason : ""}`;
@@ -569,18 +614,42 @@ export default class FactoryDashboard extends View {
         case "round": return `review round ${e.n} ${e.status}${e.reviewers ? " — " + [].concat(e.reviewers).join(", ") : ""}`;
         case "verdict": return `round ${e.n} verdict: ${e.decision}`;
         case "agent_launch": return `launch: ${e.role ?? e.agent_type}`;
-        case "agent_start": return `agent started (${e.agent_type})`;
-        case "agent_stop": return `agent finished (${e.agent_type})`;
+        case "agent_start": return `agent started (${e.agent_type ?? "helper"})`;
+        case "agent_stop": return `agent finished (${e.agent_type ?? "helper"})`;
         case "session": return `session ${e.source ?? "bound"}${e.terminal ? " in " + e.terminal : ""}`;
         case "handoff": return `worktree session opened`;
         default: return `${e.type}${e.text ? ": " + e.text : ""}`;
       }
     };
+    // Group chronologically by phase, then show newest first.
+    const groups = [];
+    let cur = { phase: "spec", evs: [] };
+    groups.push(cur);
+    for (const e of all) {
+      if (e.type === "phase" && e.status === "start" && e.phase !== cur.phase) { cur = { phase: e.phase, evs: [] }; groups.push(cur); }
+      if (this.tlAll || !noise.has(e.type)) cur.evs.push(e);
+    }
+    const d = this.snap.durations?.phases ?? {};
+    const shown = groups.reduce((n, g) => n + g.evs.length, 0);
+    const rows = [];
+    [...groups].reverse().forEach((g, gi) => {
+      if (!g.evs.length) return;
+      const p = d[g.phase];
+      rows.push(h_flex().id(`tg-${gi}`).gap(10).items_center().pt(gi ? 8 : 0).pb(2).border_b(1).border_color(t.border)
+        .child(div().text_size(11).font_semibold().text_color(t.foreground).child((PHASE_LABEL[g.phase] ?? g.phase).toUpperCase()))
+        .child(div().text_size(11).text_color(t.dim).child(p ? `${secs(p.wall)} · agents ${secs(p.agents)} · waiting on you ${secs(p.human)}` : "")));
+      [...g.evs].reverse().forEach((e, i) => rows.push(h_flex().id(`ev-${gi}-${i}`).gap(10).items_start()
+        .child(div().w(118).flex_none().text_size(11).font_family("monospace").text_color(t.dim).child(`${new Date(e.ts).toLocaleDateString([], { month: "short", day: "numeric" })} ${hhmm(e.ts)}`))
+        .child(div().flex_1().text_size(12).text_color(noise.has(e.type) || e.type === "agent_launch" ? t.muted : t.foreground).child(label(e)))));
+    });
     return this.card(t, "timeline")
-      .child(this.title(t, "Timeline", `${this.snap.events.length} recent events`))
-      .children(evs.map((e, i) => h_flex().id(`ev-${i}`).gap(10).items_start()
-        .child(div().w(72).flex_none().text_size(11).font_family("monospace").text_color(t.dim).child(hhmm(e.ts)))
-        .child(div().flex_1().text_size(12).text_color(e.type.startsWith("agent") ? t.muted : t.foreground).child(label(e)))));
+      .child(h_flex().items_center().gap(10)
+        .child(this.title(t, "Timeline", `${shown} of ${all.length} events · whole run`))
+        .child(div().flex_1())
+        .child(div().id("tl-toggle").cursor_pointer().text_size(11).text_color(t.muted).hover((x) => x.text_color(t.foreground))
+          .on_click((_e, cx) => { this.tlAll = !this.tlAll; cx.notify(); })
+          .child(`${this.tlAll ? "☐" : "☑"} milestones only`)))
+      .children(rows);
   }
 
   artifacts(t) {
@@ -624,7 +693,7 @@ export default class FactoryDashboard extends View {
     const body = this.tab === "graph" ? [this.graph(t, c)]
       : this.tab === "agents" ? [this.agentList(t, c)]
       : this.tab === "timeline" ? [this.timeline(t)]
-      : [this.pipeline(t, c), this.now(t, c), this.build(t, c), this.review(t, c)].filter(Boolean);
+      : [this.pipeline(t, c), this.now(t, c), this.durations(t, c), this.build(t, c), this.review(t, c)].filter(Boolean);
     const left = v_flex().id("left").flex_1().h_full().min_w(0).min_h(0)
       .child(this.header(t, c))
       .child(h_flex().px(16).py(8).gap(12).items_center().border_b(1).border_color(t.border)

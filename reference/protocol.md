@@ -123,6 +123,43 @@ Event emission is best-effort: never let a failing `event` call stop the phase.
 
 Outside Herdr, skip all of this silently and print the equivalent commands for the user instead.
 
+## Agent state is read, never remembered
+
+The conductor has repeatedly told the user agents were "still running" after they had finished, and
+stalled a review round waiting for them. Agent hand-backs arrive as messages that are easy to batch,
+skim or lose (especially across a context summary). So:
+
+- **Never say an agent is running, or that you are waiting for one, without first running
+  `python3 $F status <slug>`** in this turn. It reads the hook-recorded events and the files on disk,
+  lists what is actually running, and prints the `next` action. Quote what it says, not your memory.
+- **After every agent hand-back or task notification, run `status` and act on `next` in the same turn.**
+  When several hand-backs arrive together, handle all of them before replying.
+- If `status` shows nothing running and work is pending, don't wait: do the next step. If a report you
+  expected is missing, run `python3 $F collect <slug>` (it re-saves every finished agent's report from
+  its transcript) before concluding an agent is still working.
+- Hand-backs that arrived before a context summary are not lost: they're in `FEATURE/agents/<id>.md`.
+- **Questions about progress** ("is it running?", "anything left?", "why is the dashboard yellow?")
+  are answered from `status`, run in that turn, never from memory.
+
+## Never stall between steps
+
+Seen in practice: the conductor finished a phase and ended its turn with "say if you want to start the
+next one"; set `phase: learn` without invoking the learn skill (the dashboard sat yellow at "promote
+learnings"); and went quiet while slice hand-backs piled up. The rules:
+
+- **A phase transition is one action**: update `state.md`, emit the events, and invoke the next phase's
+  skill in the same turn. The only places the conductor hands control to the human are gates,
+  approver escalations, deviations, and the questions inside the learn phase, and each is asked with
+  `AskUserQuestion`, never left as an open "let me know".
+- **End a turn only when** an agent is running (say which, per `status`), or a question to the human is
+  open, or the feature is `done`. Otherwise, do the `next` action from `status`.
+- The plugin's `Stop` hook enforces this: if the feature has a pending `next` and nothing is running or
+  waiting on the human, it blocks the end of the turn once and shows `next`. Do it, or state explicitly
+  why control goes to the user.
+- When a long agent finishes, tell the user the outcome in a line or two before launching the next one,
+  so they are never left without news.
+
+
 ## Settled decisions (`FEATURE/settled.md`)
 
 Every time the human answers a question or approves a gate with a change, append the decision

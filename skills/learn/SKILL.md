@@ -50,5 +50,6 @@ merge with existing entries, and remove anything the new lesson supersedes. Mark
 
 ## 4. Close
 
-Set `phase: done`, then report what was promoted and where, plus the branch, the commits and the review
+Set `phase: done` and emit `phase phase=learn status=done` (this turns the dashboard's "promote
+learnings" step green; `python3 $F status <slug>` must then say the feature is done), then report what was promoted and where, plus the branch, the commits and the review
 summary. Remind the user that opening the PR is up to them; the worktree can be removed later with `git wtd <branch>`. Other features may be promoting learnings at the same time: re-read each brain file right before editing it and make targeted edits.

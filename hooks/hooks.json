@@ -1,5 +1,5 @@
 {
-  "description": "Software factory: records subagent activity of factory-bound sessions into the feature's events.jsonl (for the Herdr dashboard) and restores feature context when a session starts in a feature worktree. No-op for sessions not bound to a factory feature.",
+  "description": "Software factory: records subagent activity of factory-bound sessions into the feature's events.jsonl (for the Herdr dashboard) and restores feature context when a session starts in a feature worktree. Before a bound conductor session ends its turn, blocks once if the feature has a pending next action and no agent is running. No-op for sessions not bound to a factory feature.",
   "hooks": {
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/factory.py", "hook"], "timeout": 10 } ] }
@@ -14,6 +14,9 @@
       { "hooks": [ { "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/factory.py", "hook"], "timeout": 10 } ] }
     ],
     "SubagentStop": [
+      { "hooks": [ { "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/factory.py", "hook"], "timeout": 10 } ] }
+    ],
+    "Stop": [
       { "hooks": [ { "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/factory.py", "hook"], "timeout": 10 } ] }
     ]
   }

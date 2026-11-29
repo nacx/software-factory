@@ -10,6 +10,10 @@
   feature-for-cwd                      print the slug whose worktree is the current worktree
   hook                                 Claude Code hook entrypoint (JSON on stdin)
   snapshot <slug|feature_dir>          JSON view of a feature for the dashboard
+  collect <slug>                       re-save reports of finished agents from their transcripts
+                                       (and file review reports into review/round-N/)
+  status <slug>                        ground truth for the conductor: running agents, who is waiting on
+                                       the human, review round progress and the next action (any phase)
   transcript <jsonl> <out.md>          render a subagent transcript as markdown
   herdr detect | install-mod | dashboard <slug> | open-worktree <slug>
 """
@@ -347,6 +351,18 @@ def _hook(data):
     if not slug:
         return
     fdir = brain / "features" / slug
+    if ev == "Stop":
+        # Before the conductor ends its turn: if nothing is running, nobody is being asked anything,
+        # and the feature has a next action, block once and hand it the ground truth.
+        if data.get("stop_hook_active"):
+            return
+        stat = compute_status(fdir)
+        if stat.get("phase") in ("build", "review", "learn") and not stat["running"] and not stat["human"]:
+            print(json.dumps({"decision": "block", "reason": (
+                f"factory: feature '{slug}' has work pending and no agent is running. "
+                f"Next: {stat['next']}. Do it now, or, if you are deliberately handing control to the "
+                f"user (a question, a gate), say so explicitly and stop again.")}))
+        return
     ti = data.get("tool_input") or {}
     if ev == "PreToolUse":
         emit(fdir, "agent_launch", tool_use_id=data.get("tool_use_id"), role=ti.get("description"),
@@ -370,14 +386,77 @@ def _hook(data):
     elif ev == "SubagentStop":
         aid = data.get("agent_id") or "unknown"
         report = None
-        msg = data.get("last_assistant_message")
+        msg = handback_report(data.get("agent_transcript_path")) or data.get("last_assistant_message")
         if msg:
             adir = fdir / "agents"
             adir.mkdir(exist_ok=True)
             report = adir / f"{aid}.md"
             report.write_text(msg if isinstance(msg, str) else json.dumps(msg, indent=2))
+        filed = file_review_report(fdir, aid, report)
         emit(fdir, "agent_stop", agent_id=aid, agent_type=data.get("agent_type"),
-             transcript=data.get("agent_transcript_path"), report=str(report) if report else None)
+             transcript=data.get("agent_transcript_path"), report=str(report) if report else None,
+             filed=str(filed) if filed else None)
+
+
+def handback_report(transcript):
+    """The agent's final report: the last SubagentHandback message in its transcript, else its last
+    assistant text. last_assistant_message alone is unreliable (it can be a tool error)."""
+    if not transcript:
+        return None
+    handback, text = None, None
+    try:
+        with open(transcript) as f:
+            for raw in f:
+                try:
+                    msg = (json.loads(raw).get("message") or {})
+                except ValueError:
+                    continue
+                content = msg.get("content")
+                if msg.get("role") != "assistant" or not isinstance(content, list):
+                    continue
+                for b in content:
+                    if b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
+                        handback = (b.get("input") or {}).get("message") or handback
+                    elif b.get("type") == "text" and b.get("text", "").strip():
+                        text = b["text"]
+    except OSError:
+        return None
+    return handback or text
+
+
+REVIEW_ROLE = re.compile(r"^review r(\d+):\s*([a-z]+)", re.I)
+REVIEWER_ALIASES = {"tests": "test", "arch": "architecture", "sec": "security", "prac": "practices",
+                    "cons": "consistency"}
+
+
+def role_of(fdir, aid):
+    evs = read_events(fdir)
+    tools = {e.get("tool_use_id") for e in evs if e["type"] == "agent_link" and e.get("agent_id") == aid}
+    return next((e.get("role") or "" for e in evs if e["type"] == "agent_launch" and e.get("tool_use_id") in tools), "")
+
+
+def file_review_report(fdir, aid, report):
+    """A reviewer launched as `review r<N>: <name>` has its report saved verbatim to
+    review/round-N/<name>.md, and the approver's to verdict.md, so no report depends on the
+    conductor remembering to save it. Fix-round implementers are not filed."""
+    if not report:
+        return None
+    m = REVIEW_ROLE.match(role_of(fdir, aid))
+    if not m:
+        return None
+    n, name = int(m.group(1)), m.group(2).lower()
+    name = REVIEWER_ALIASES.get(name, name)
+    text = report.read_text(errors="replace")
+    if name == "approver":
+        if not re.match(r"\s*#\s*Round\s+\d+\s+verdict:", text):
+            return None
+        name = "verdict"
+    elif name == "fix" or not re.search(r"^##\s*Reviewer", text, re.M | re.I):
+        return None
+    out = fdir / "review" / f"round-{n}" / f"{name}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text if text.endswith("\n") else text + "\n")
+    return out
 
 
 # ---------------------------------------------------------------- snapshot
@@ -496,12 +575,80 @@ def build_agents(evs):
         claimed.add(aid)
         st, stop = starts.get(aid), stops.get(aid)
         typ = (st or {}).get("type") or (stop or {}).get("agent_type")
-        out.append({"id": aid, "role": typ, "type": typ, "status": "done" if stop else "running",
+        out.append({"id": aid, "role": typ or "helper", "type": typ or "helper",
+                    "status": "done" if stop else "running",
                     "started": st["ts"] if st else None, "ended": stop["ts"] if stop else None,
                     "report": stop.get("report") if stop else None,
                     "transcript": stop.get("transcript") if stop else None,
                     "ctx": (st or stop)["ctx"]})
+    # Agents with no launch used to be appended at the end; order everything by when it ran.
+    out.sort(key=lambda a: a["started"] or a["ended"] or "")
     return out
+
+
+SIDE_TYPES = ("Explore", "general-purpose", "claude-code-guide", "helper", "web-fetch")
+
+
+def is_side(a):
+    """Research and helper agents that answer a step rather than being a step: drawn at the side of
+    the step they ran during. Explore/general-purpose agents are the main work in spec and design."""
+    typ = a.get("type") or "helper"
+    if typ == "helper":
+        return True
+    return typ in SIDE_TYPES and (a.get("ctx") or {}).get("phase") not in ("spec", "design", "plan")
+
+
+def phase_times(evs, agents, phase, now_iso):
+    """Wall time per phase (first start → last done, or now while active), the time agents of the
+    phase were running (union of their intervals), and time spent waiting on the human at gates."""
+    def ts(x):
+        return datetime.fromisoformat(x).timestamp()
+    out, starts, ends = {}, {}, {}
+    for e in evs:
+        if e["type"] == "phase" and e.get("phase") in PHASES:
+            if e.get("status") == "start":
+                starts.setdefault(e["phase"], e["ts"])
+            elif e.get("status") == "done":
+                ends[e["phase"]] = e["ts"]
+    first = evs[0]["ts"] if evs else None
+    if first and "spec" not in starts and phase in PHASES:
+        starts["spec"] = first
+    for i, ph in enumerate(PHASES):
+        a = starts.get(ph)
+        if not a:
+            continue
+        b = ends.get(ph) or next((starts[q] for q in PHASES[i + 1:] if q in starts), None)
+        if not b:
+            b = now_iso if ph == phase else None
+        if not b:
+            continue
+        ivs = sorted((ts(x["started"] or x["ended"]), ts(x["ended"] or now_iso)) for x in agents
+                     if (x.get("ctx") or {}).get("phase") == ph and (x["started"] or x["ended"]))
+        busy, cur = 0.0, None
+        for s0, e0 in ivs:
+            if cur and s0 <= cur[1]:
+                cur[1] = max(cur[1], e0)
+            else:
+                if cur:
+                    busy += cur[1] - cur[0]
+                cur = [s0, e0]
+        if cur:
+            busy += cur[1] - cur[0]
+        wait, w0 = 0.0, None
+        for e in evs:
+            if e["type"] == "gate" and e.get("phase") == ph:
+                if e.get("status") == "waiting":
+                    w0 = ts(e["ts"])
+                elif w0 is not None:
+                    wait += ts(e["ts"]) - w0
+                    w0 = None
+        if w0 is not None and ph == phase:
+            wait += ts(now_iso) - w0
+        out[ph] = {"start": a, "end": b, "wall": int(ts(b) - ts(a)), "agents": int(busy), "human": int(wait),
+                   "active": not ends.get(ph) and ph == phase}
+    end = ends.get("learn") if phase == "done" else now_iso
+    total = int(ts(end) - ts(first)) if first and end else 0
+    return {"total": total, "start": first, "end": end, "phases": out}
 
 
 # ---------------------------------------------------------------- graph
@@ -547,10 +694,17 @@ def build_graph(phases, agents, slices, rounds, evs, st):
         s = pstat.get(ph)
         return {"done": "approved", "waiting": "waiting", "active": "active"}.get(s, "pending")
 
-    by_phase = {}
+    by_phase, side = {}, []
     for i, a in enumerate(agents):
         a["_i"] = i
-        by_phase.setdefault((a.get("ctx") or {}).get("phase", "spec"), []).append(a)
+        if is_side(a):
+            side.append(a)
+        else:
+            by_phase.setdefault((a.get("ctx") or {}).get("phase", "spec"), []).append(a)
+    gate_ts = {}
+    for e in evs:
+        if e["type"] == "gate":
+            gate_ts.setdefault(e.get("phase"), [e["ts"], e["ts"]])[1] = e["ts"]
     prev = None  # node ids feeding the next stage
 
     # spec / design / plan
@@ -638,13 +792,40 @@ def build_graph(phases, agents, slices, rounds, evs, st):
             prev = [fid]
 
     # learn
-    if pstat.get("learn") in ("active", "waiting", "done") or any(v == "DONE" for v in verdicts.values()):
+    learn_on = pstat.get("learn") in ("active", "waiting", "done") or any(v == "DONE" for v in verdicts.values())
+    if learn_on:
         lane.update(id="learn", label="Learn")
         c = col("learn", "Learn")
         ids = [node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a) for a in by_phase.get("learn", [])]
         g = node(c, "gate-learn", "You", "gate", gate_status("learn"), sub="promote learnings")
         link(prev, ids or g, "verdicts + inbox")
         link(ids, g, "candidates")
+
+    # Side agents: placed in the column of the step they ran during, with arrows out and back.
+    steps = []  # (start, end, column, node id) for every main node with a time
+    for c in cols:
+        for n in c["nodes"]:
+            if n["kind"] == "agent" and (n.get("started") or n.get("ended")):
+                steps.append((n.get("started") or n["ended"], n.get("ended") or "9999", c, n["id"]))
+            elif n["kind"] == "gate":
+                ph = n["id"].removeprefix("gate-")
+                if ph in gate_ts:
+                    steps.append((gate_ts[ph][0], gate_ts[ph][1], c, n["id"]))
+    steps.sort(key=lambda x: x[0])
+    for a in side:
+        t0 = a.get("started") or a.get("ended") or ""
+        inside = [x for x in steps if x[0] <= t0 <= x[1]]
+        before = [x for x in steps if x[0] <= t0]
+        anchor = (inside or before or steps or [None])[-1]
+        if not anchor:
+            continue
+        _, _, c, aid = anchor
+        label = "helper" if (a.get("type") or "helper") == "helper" else _short(a)
+        nid = node(c, f"a{a['_i']}", label, "agent", ag_status(a), a,
+                   sub=None if label != "helper" else "internal")
+        c["nodes"][-1]["side"] = aid
+        edges.append({"from": aid, "to": nid, "label": None, "side": True})
+        edges.append({"from": nid, "to": aid, "label": None, "side": True})
     for a in agents:
         a.pop("_i", None)
     return {"columns": [c for c in cols if c["nodes"]], "edges": edges}
@@ -716,9 +897,10 @@ def cmd_snapshot(args):
     print(json.dumps({
         "feature": str(fdir), "state": st, "phases": phases, "slices": slices,
         "slices_done": len(done_slices), "rounds": rounds,
-        "max_rounds": int(st.get("max_rounds") or 10), "agents": agents[-60:], "running": len(running),
+        "max_rounds": int(st.get("max_rounds") or 10), "agents": agents, "running": len(running),
+        "durations": phase_times(evs, agents, phase, now()),
         "graph": build_graph(phases, agents, slices, rounds, evs, st),
-        "session": session, "next": nxt, "artifacts": artifacts, "events": evs[-80:],
+        "session": session, "next": nxt, "artifacts": artifacts, "events": evs,
     }))
 
 
@@ -892,6 +1074,111 @@ def cmd_herdr(args):
         sys.exit(f"unknown herdr subcommand {sub}")
 
 
+def cmd_collect(args):
+    """Recovery: for every finished agent, save its report from the transcript and file it."""
+    fdir = feature_dir(args[0])
+    filed = []
+    for e in read_events(fdir):
+        if e["type"] != "agent_stop" or not e.get("agent_id") or not e.get("transcript"):
+            continue
+        msg = handback_report(e["transcript"])
+        if not msg:
+            continue
+        adir = fdir / "agents"
+        adir.mkdir(exist_ok=True)
+        report = adir / f"{e['agent_id']}.md"
+        report.write_text(msg)
+        out = file_review_report(fdir, e["agent_id"], report)
+        if out:
+            filed.append(str(out))
+    print(json.dumps({"filed": filed}, indent=2))
+
+
+def human_wait(evs):
+    """The phase whose gate (or review escalation) is waiting on the human, if any."""
+    waiting = None
+    for e in evs:
+        if e["type"] == "gate":
+            waiting = e.get("phase") if e.get("status") == "waiting" else None
+        elif e["type"] == "verdict":
+            waiting = "review escalation" if e.get("decision") == "ESCALATE" else None
+        elif e["type"] == "round" and e.get("status") == "start":
+            waiting = None
+    return waiting
+
+
+def compute_status(fdir):
+    """What the conductor must act on, from recorded events and files, never from memory."""
+    st = read_state(fdir)
+    evs = read_events(fdir)
+    agents = build_agents(evs)
+    running = [a for a in agents if a["status"] == "running"]
+    phase = st.get("phase")
+    out = {"phase": phase, "running": [a["role"] for a in running], "human": human_wait(evs)}
+    if out["human"]:
+        out["next"] = f"waiting on the human ({out['human']}): ask with AskUserQuestion if not asked yet"
+        return out
+    if running:
+        out["next"] = "wait for: " + ", ".join(a["role"] for a in running)
+    rounds = [e for e in evs if e["type"] == "round" and e.get("status") == "start"]
+    if phase == "review" and rounds:
+        r = rounds[-1]
+        n = int(r.get("n") or 0)
+        want = r.get("reviewers") or []
+        want = json.loads(want) if isinstance(want, str) else want
+        rdir = fdir / "review" / f"round-{n}"
+        have = sorted(f.stem for f in rdir.glob("*.md") if f.stem not in ("checks", "verdict"))
+        missing = [w for w in want if REVIEWER_ALIASES.get(w, w) not in have]
+        verdict = (rdir / "verdict.md").exists()
+        ap_running = any(re.match(rf"review r{n}:\s*approver", a["role"] or "", re.I) for a in running)
+        rv_running = [a["role"] for a in running if REVIEW_ROLE.match(a["role"] or "")
+                      and int(REVIEW_ROLE.match(a["role"]).group(1)) == n
+                      and REVIEW_ROLE.match(a["role"]).group(2).lower() != "approver"]
+        if verdict:
+            vt = (rdir / "verdict.md").read_text(errors="replace")
+            m = re.search(r"verdict:\s*(DONE|FIX|ESCALATE)", vt)
+            d = m.group(1) if m else "?"
+            nxt = {"DONE": "verdict DONE: write review/summary.md, set phase learn and invoke factory:learn now",
+                   "FIX": f"verdict FIX: launch the fix implementer (`review r{n}: fix`) now, unless it ran",
+                   "ESCALATE": "verdict ESCALATE: ask the human the approver's questions now"}.get(d, "read verdict.md")
+        elif ap_running:
+            nxt = f"wait: the round-{n} approver is running"
+        elif not missing:
+            nxt = f"LAUNCH THE APPROVER NOW: every round-{n} report is in"
+        elif rv_running:
+            nxt = "wait: reviewers still running: " + ", ".join(rv_running)
+        else:
+            nxt = ("reviewers finished but reports missing for %s: run `collect`, then launch the approver"
+                   % ", ".join(missing))
+        out["round"] = {"n": n, "expected": want, "reported": have, "missing": missing, "verdict": verdict}
+        out["next"] = nxt
+    elif running:
+        pass
+    elif phase == "build":
+        done = {str(e.get("id")) for e in evs if e["type"] == "slice" and e.get("status") == "done"}
+        order = [x["id"] for x in parse_slices(fdir)]
+        tests = any((a["role"] or "").startswith("acceptance tests") and a["status"] == "done" for a in agents)
+        todo = [i for i in order if i not in done]
+        if "0" in done and not tests:
+            out["next"] = "launch the acceptance-test writer now"
+        elif todo:
+            out["next"] = f"launch slice {todo[0]} now (after verifying the previous one)"
+        else:
+            out["next"] = "every slice is done: run the full toolchain, set phase review and invoke factory:review now"
+    elif phase == "learn":
+        out["next"] = ("invoke factory:learn now: triage learnings-inbox.md with the human, write the brain, "
+                       "set phase done (the dashboard's 'promote learnings' step stays yellow until then)")
+    elif phase == "done":
+        out["next"] = "feature done: nothing left"
+    else:
+        out["next"] = f"no agent is running: continue the {phase} phase"
+    return out
+
+
+def cmd_status(args):
+    print(json.dumps(compute_status(feature_dir(args[0])), indent=2))
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -899,7 +1186,8 @@ def main():
     fn = {"paths": cmd_paths, "preflight": cmd_preflight, "worktree": cmd_worktree,
           "sync": cmd_sync, "event": cmd_event, "session": cmd_session,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
-          "transcript": cmd_transcript, "herdr": cmd_herdr}.get(cmd)
+          "transcript": cmd_transcript, "herdr": cmd_herdr,
+          "status": cmd_status, "collect": cmd_collect}.get(cmd)
     if not fn:
         sys.exit(__doc__)
     fn(args)

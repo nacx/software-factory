@@ -58,19 +58,28 @@ Checks: <FEATURE>/review/round-N/checks.md
 Review read-only. Return the findings format.
 ```
 
-Save each report verbatim to `FEATURE/review/round-N/<reviewer>.md`.
+The plugin hook saves each report verbatim to `FEATURE/review/round-N/<reviewer>.md` when the reviewer
+stops (it keys on the `review r<N>: <reviewer>` description, so keep that exact form). You don't copy
+reports by hand.
+
+**Wait correctly.** After each reviewer hand-back, run `python3 $F status <slug>` and do what its
+`next` says. The moment it says `LAUNCH THE APPROVER NOW`, launch it — don't summarise findings to the
+user first and don't wait for a reviewer you *think* is still running. Never tell the user which
+reviewers are running without having run `status` in that turn (see protocol → "Agent state is read,
+never remembered"). If `status` reports missing reports while nothing is running, run
+`python3 $F collect <slug>`, then `status` again.
 
 ## 4. Approver
 
-Launch `factory:approver` with the round's directory, previous verdicts, the spec, `settled.md`,
+Launch `factory:approver` (description `review r<N>: approver`) with the round's directory, previous verdicts, the spec, `settled.md`,
 `implementation-notes.md`, the worktree, the diff range, `max_rounds` (from `project.md` → `review.max_rounds`, default **10**)
-and N. Save its output to `review/round-N/verdict.md` (first line `# Round N verdict: <DECISION>`; the dashboard
-parses it), emit `verdict n=<N> decision=<DECISION>`, and append the learnings candidates to `learnings-inbox.md`.
+and N. The hook saves its output to `review/round-N/verdict.md` (first line `# Round N verdict: <DECISION>`;
+the dashboard parses it); confirm with `status` that `verdict` is true, emit `verdict n=<N> decision=<DECISION>`, and append the learnings candidates to `learnings-inbox.md`.
 Update `state.md` (`review_round`, log).
 
 ## 5. Act on the verdict
 
-- **FIX** → launch a new `factory:implementer` in **fix mode** with the paths to `verdict.md`
+- **FIX** → launch a new `factory:implementer` in **fix mode** (description `review r<N>: fix`) with the paths to `verdict.md`
   (fix brief only), `design.md`, the brain and `W`. It fixes, runs the checks, and commits
   `fix(<slug>): review round N` (one commit per round). Then go to round N+1.
 - **ESCALATE** → present the approver's questions to the human with `AskUserQuestion` (its
@@ -78,4 +87,5 @@ Update `state.md` (`review_round`, log).
   design or spec, return that to the conductor. Otherwise continue with FIX for the agreed items.
 - **DONE** → write `FEATURE/review/summary.md`: a table per round (reviewers run; findings
   blocking/major/minor; fixed, deferred, rejected), the deferred items, and the final checks.
-  Show the user the table and the deferred list. Set `phase: learn`.
+  Show the user the table and the deferred list. Set `phase: learn`, emit the phase events, and
+  invoke `factory:learn` in the same turn (don't ask whether to start it).
