@@ -36,3 +36,7 @@ herdr-app do tab.new '{"mod":"factory-dashboard","name":"factory demo","props":{
 ```
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the design and decision log.
+
+## License
+
+Copyright 2026 Ignasi Barrera. Licensed under the [Apache License, Version 2.0](LICENSE).

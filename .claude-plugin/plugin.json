@@ -4,5 +4,6 @@
   "description": "Software factory: spec → design → plan → build → review → learn, honoring each project's established architecture and accumulating learnings across features.",
   "author": {
     "name": "nacx"
-  }
+  },
+  "license": "Apache-2.0"
 }
