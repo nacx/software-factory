@@ -15,6 +15,7 @@
   status <slug>                        ground truth for the conductor: running agents, who is waiting on
                                        the human, review round progress and the next action (any phase)
   transcript <jsonl> <out.md>          render a subagent transcript as markdown
+  render-md <file.md> [--theme dark|light]  split markdown into text + rendered Mermaid PNGs (dashboard)
   herdr detect | install-mod | dashboard <slug> | open-worktree <slug>
 """
 import json
@@ -940,6 +941,78 @@ def cmd_transcript(args):
     print(out)
 
 
+# ---------------------------------------------------------------- render-md
+
+MERMAID_RE = re.compile(r"^```mermaid[^\n]*\n(.*?)^```[ \t]*$", re.M | re.S)
+
+
+def mmdc_bin():
+    env = os.environ.get("FACTORY_MMDC")
+    return env if env and Path(env).exists() else shutil.which("mmdc")
+
+
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def render_mermaid(code, theme):
+    """Renders one diagram to a cached PNG under the Herdr config dir (where mods load images
+    from). Returns a segment for the dashboard."""
+    import hashlib
+    key = hashlib.sha1(f"{theme}\n{code}".encode()).hexdigest()[:16]
+    rel = f"factory-diagrams/{key}.png"
+    out = herdr_home() / rel
+    seg = {"kind": "mermaid", "code": code}
+    if not out.exists():
+        mmdc = mmdc_bin()
+        if not mmdc:
+            seg["error"] = "Install mermaid-cli to render diagrams: npm install -g @mermaid-js/mermaid-cli"
+            return seg
+        out.parent.mkdir(parents=True, exist_ok=True)
+        src, cfg = out.with_suffix(".mmd"), out.with_suffix(".json")
+        src.write_text(code)
+        cfg.write_text(json.dumps({"theme": "dark" if theme == "dark" else "default",
+                                   "themeVariables": {"fontFamily": "Inter, Helvetica, Arial, sans-serif"}}))
+        try:
+            r = subprocess.run([mmdc, "-q", "-i", str(src), "-o", str(out), "-c", str(cfg),
+                                "-b", "transparent", "-s", "2"], capture_output=True, text=True, timeout=90)
+            if r.returncode != 0 or not out.exists():
+                seg["error"] = (r.stderr or r.stdout or "mmdc failed").strip().splitlines()[-1][:300]
+                return seg
+        except subprocess.TimeoutExpired:
+            seg["error"] = "mmdc timed out"
+            return seg
+        finally:
+            src.unlink(missing_ok=True)
+            cfg.unlink(missing_ok=True)
+    size = png_size(out)
+    if not size:
+        seg["error"] = "rendered image is not a PNG"
+        return seg
+    # Rendered at 2x: display at half the pixel size.
+    seg.update(kind="image", path=rel, abs=str(out), w=size[0] // 2, h=size[1] // 2)
+    return seg
+
+
+def cmd_render_md(args):
+    path = Path(args[0])
+    theme = args[args.index("--theme") + 1] if "--theme" in args else "dark"
+    text = path.read_text()
+    segs, pos = [], 0
+    for m in MERMAID_RE.finditer(text):
+        if m.start() > pos:
+            segs.append({"kind": "md", "text": text[pos:m.start()]})
+        segs.append(render_mermaid(m.group(1).rstrip() + "\n", theme))
+        pos = m.end()
+    if pos < len(text):
+        segs.append({"kind": "md", "text": text[pos:]})
+    print(json.dumps({"segments": segs, "renderer": mmdc_bin()}))
+
+
 # ---------------------------------------------------------------- herdr
 
 def plugin_installed():
@@ -1186,7 +1259,7 @@ def main():
     fn = {"paths": cmd_paths, "preflight": cmd_preflight, "worktree": cmd_worktree,
           "sync": cmd_sync, "event": cmd_event, "session": cmd_session,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
-          "transcript": cmd_transcript, "herdr": cmd_herdr,
+          "transcript": cmd_transcript, "render-md": cmd_render_md, "herdr": cmd_herdr,
           "status": cmd_status, "collect": cmd_collect}.get(cmd)
     if not fn:
         sys.exit(__doc__)

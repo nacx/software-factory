@@ -1,16 +1,45 @@
 // Software factory live dashboard for one feature.
 // props: { feature: "<brain>/features/<slug>", plugin: "<plugin root>" }
+//    or   { doc: "<file.md>", plugin, title }: a full-tab document preview (Mermaid rendered).
 // Data comes from `factory.py snapshot` (state.md, plan.md, review rounds, events.jsonl written by
 // the factory skills and its Claude Code hooks). Left: the run. Right: the selected artifact/report.
 
-import { View, div, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, TextView, ScrollHandle } from "gpui-base";
+import { View, div, image, PathBuilder } from "gpui-kit";
+import { v_flex, h_flex, TextView, ScrollHandle, Editor, EditorState } from "gpui-base";
 import { exec, readTextFile, props, theme, run, agents, checking } from "herdr";
+const theme_ = theme;
 
 const PHASE_LABEL = { spec: "Spec", design: "Design", plan: "Plan", build: "Build", review: "Review", learn: "Learn" };
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const alpha = (c, a) => (typeof c === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(c) ? c.slice(0, 7) + a : c);
 const base = (p) => (p ?? "").split("/").slice(-2).join("/");
+// Fenced-code languages → the code view's language ids (it takes file-extension style names).
+const LANG = { typescript: "js", ts: "js", tsx: "js", javascript: "js", jsx: "js", mjs: "js", golang: "go",
+  rust: "rs", python: "py", bash: "sh", shell: "sh", zsh: "sh", console: "sh", yml: "yaml", toml: "yaml",
+  jsonc: "json", terraform: "tf", protobuf: "proto", proto3: "proto" };
+const CODE_LINE = 18, CODE_PAD = 20;
+
+// Splits Markdown into runs of text, fenced code blocks and ```mermaid diagrams (numbered in order,
+// matching the order `factory.py render-md` renders them in).
+function splitDoc(text) {
+  const parts = [], re = /^(```|~~~)[ \t]*([\w+#.-]*)[^\n]*\n([\s\S]*?)^\1[ \t]*$/gm;
+  let pos = 0, m, mi = 0;
+  while ((m = re.exec(text))) {
+    if (m.index > pos) parts.push({ kind: "md", text: text.slice(pos, m.index) });
+    const lang = (m[2] || "").toLowerCase(), code = m[3].replace(/\n$/, "");
+    parts.push(lang === "mermaid" && m[1] === "```" ? { kind: "mermaid", code, n: mi++ } : { kind: "code", lang, code });
+    pos = re.lastIndex;
+  }
+  if (pos < text.length) parts.push({ kind: "md", text: text.slice(pos) });
+  return parts;
+}
+
+function isDark(t) {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(t.background ?? t.surface ?? "");
+  if (!m) return true;
+  const [r, g, b] = m.slice(1).map((x) => parseInt(x, 16));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+}
 
 function ago(iso) {
   if (!iso) return "";
@@ -48,6 +77,7 @@ export default class FactoryDashboard extends View {
     this.autoscroll = true;
     this.lastCols = 0;
     this.tlAll = true;        // timeline: every event, or milestones only
+    if (props()?.doc) this.sel = { title: props().title ?? base(props().doc), path: props().doc, text: null };
     this.load(cx);
     if (checking()) return;
     cx.timer.every(2000, (cx) => this.load(cx));
@@ -58,7 +88,7 @@ export default class FactoryDashboard extends View {
 
   load(cx) {
     cx.spawn(async (cx) => {
-      try {
+      if (!props()?.doc) try {
         const r = await exec("python3", [`${this.plugin()}/scripts/factory.py`, "snapshot", this.feature()], { timeout: 15000 });
         if (r.code === 0) {
           const raw = r.stdout;
@@ -69,15 +99,54 @@ export default class FactoryDashboard extends View {
           if (changed || this.snap.running > 0) cx.notify();
         } else { this.error = (r.stderr || r.stdout || "snapshot failed").trim(); cx.notify(); }
       } catch (e) { this.error = String(e); cx.notify(); }
-      if (this.sel?.path) {
+      const sel = this.sel;
+      if (sel?.path) {
         let text = null;
-        try { text = await readTextFile(this.sel.path); } catch {}
-        if (text !== this.sel.text) { this.sel.text = text; cx.notify(); }
+        try { text = await readTextFile(sel.path); } catch {}
+        if (sel !== this.sel) return;
+        const theme = isDark(theme_()) ? "dark" : "light";
+        if (text !== sel.text || theme !== sel.theme) { this.setDoc(sel, text); sel.diagrams = null; cx.notify(); }
+        if (sel.parts?.some((p) => p.kind === "mermaid") && !sel.diagrams && !sel.rendering) {
+          sel.rendering = true;
+          cx.notify();
+          try {
+            const r = await exec("python3", [`${this.plugin()}/scripts/factory.py`, "render-md", sel.path, "--theme", theme], { timeout: 180000 });
+            if (r.code === 0) sel.diagrams = JSON.parse(r.stdout).segments.filter((g) => g.kind !== "md");
+            else sel.diagrams = [], sel.renderError = (r.stderr || r.stdout).trim();
+          } catch (e) { sel.diagrams = []; sel.renderError = String(e); }
+          sel.rendering = false;
+          cx.notify();
+        }
       }
     });
   }
 
+  // Every document the dashboard opens (artifacts, agent reports, transcripts, "Open in tab") goes
+  // through here: Markdown text, syntax-coloured code blocks, and rendered Mermaid diagrams.
+  setDoc(sel, text) {
+    this.dropDoc(sel);
+    const t = theme_();
+    sel.text = text;
+    sel.theme = isDark(t) ? "dark" : "light";
+    sel.parts = text == null ? null : splitDoc(text);
+    sel.editors = [];
+    for (const p of sel.parts ?? []) {
+      if (p.kind !== "code") continue;
+      const opts = { value: p.code, readonly: true, line_numbers: false, folding: false, font_size: 12,
+        syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3,
+          number: t.ansi1, constant: t.ansi6, boolean: t.ansi6 } };
+      try { p.ed = EditorState.new({ ...opts, language: LANG[p.lang] ?? (p.lang || "txt") }); }
+      catch { p.ed = EditorState.new({ ...opts, language: "txt" }); }
+      sel.editors.push(p.ed);
+    }
+  }
+  dropDoc(sel) {
+    for (const e of sel?.editors ?? []) { try { e.release(); } catch {} }
+    if (sel) sel.editors = [];
+  }
+
   show(title, path, cx) {
+    this.dropDoc(this.sel);
     this.sel = { title, path, text: null };
     this.load(cx);
     cx.notify();
@@ -86,6 +155,7 @@ export default class FactoryDashboard extends View {
   showTranscript(a, cx) {
     if (!a.transcript) return;
     const out = `${this.feature()}/agents/${a.id}.transcript.md`;
+    this.dropDoc(this.sel);
     this.sel = { title: `${a.role || a.type} — transcript`, path: out, text: "Rendering transcript…" };
     cx.notify();
     cx.spawn(async (cx) => {
@@ -674,17 +744,50 @@ export default class FactoryDashboard extends View {
       .child(h_flex().px(14).h(36).flex_none().items_center().gap(10).border_b(1).border_color(t.border)
         .child(div().flex_1().truncate().text_size(12).font_semibold().text_color(t.foreground).child(s.title))
         .child(div().text_size(11).text_color(t.dim).truncate().max_w(260).child(base(s.path)))
-        .child(this.link(t, "v-tab", "Open in tab", () => run("tab.new", { mod: "md-preview", props: { path: s.path }, name: s.title })))
-        .child(this.link(t, "v-close", "✕", (cx) => { this.sel = null; cx.notify(); })))
+        .when(Boolean(s.rendering), (el) => el.child(div().text_size(11).text_color(t.dim).child("rendering diagrams…")))
+        .when(!props()?.doc, (el) => el
+          .child(this.link(t, "v-tab", "Open in tab", () => run("tab.new", { mod: "factory-dashboard", name: s.title,
+            props: { doc: s.path, plugin: this.plugin(), title: s.title } })))
+          .child(this.link(t, "v-close", "✕", (cx) => { this.dropDoc(this.sel); this.sel = null; cx.notify(); }))))
       .child(s.text == null
         ? div().p(20).text_color(t.dim).child("Not written yet.")
         : div().id("v-scroll").flex_1().min_h(0).overflow_y_scrollbar()
-          .child(div().px(22).py(16).text_size(13).text_color(t.foreground).child(TextView.markdown("v-md", s.text).selectable(true))));
+          .child(this.doc(t, s)));
+  }
+
+  // The document: Markdown runs, code blocks as read-only coloured code views, and each
+  // ```mermaid block as its rendered diagram (or its source plus the reason it didn't render).
+  doc(t, s) {
+    const md = (id, text) => TextView.markdown(id, text).selectable(true);
+    const body = v_flex().px(props()?.doc ? 36 : 22).py(16).gap(4).text_size(13).text_color(t.foreground);
+    if (!s.parts) return body.child(md("v-md", s.text ?? ""));
+    const frame = (id, label, inner, actions) => v_flex().id(id).my(8).rounded(8).border(1).border_color(t.border).bg(t.chrome)
+      .child(h_flex().px(10).h(24).border_b(1).border_color(t.border).items_center().gap(8)
+        .child(div().flex_1().text_size(11).text_color(t.dim).child(label)).children(actions ?? []))
+      .child(inner);
+    return body.children(s.parts.map((p, i) => {
+      if (p.kind === "md") return md(`v-md-${i}`, p.text);
+      if (p.kind === "code") {
+        const lines = p.code.split("\n").length;
+        return frame(`v-code-${i}`, p.lang || "text",
+          div().h(lines * CODE_LINE + CODE_PAD).px(10).py(6).child(Editor.new(p.ed).size_full()));
+      }
+      const g = s.diagrams?.[p.n];
+      if (g?.kind === "image") {
+        return frame(`v-dia-${i}`, "diagram",
+          div().id(`v-dia-scroll-${i}`).overflow_x_scrollbar().p(12).child(image(g.path).flex_none().w(g.w).h(g.h)),
+          [this.link(t, `v-dia-open-${i}`, "Open full size", () => exec("open", [g.abs]))]);
+      }
+      const why = !s.diagrams ? "rendering…" : `not rendered: ${g?.error ?? s.renderError ?? "unknown error"}`;
+      return frame(`v-dia-${i}`, `mermaid · ${why}`, div().px(12).py(8).text_size(12).font_family("monospace")
+        .text_color(t.muted).child(p.code));
+    }));
   }
 
   render() {
     const t = theme();
     const c = this.colors(t);
+    if (props()?.doc) return h_flex().size_full().bg(t.surface ?? t.chrome).child(this.viewer(t));
     if (!this.snap) {
       return v_flex().size_full().bg(t.surface ?? t.chrome).p(24).gap(8)
         .child(div().text_color(t.foreground).font_semibold().child("Software factory"))

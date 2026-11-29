@@ -65,7 +65,110 @@ Users who bring their own GitOps repo follow a manual guide with gaps and must h
 - **AC-5** Next steps — Then it prints the manual steps that couldn't be automated, with exact commands.
 - **AC-6** Non-interactive — Given `--yes`, Then no prompts are shown.
 """)
-w("design.md", "# Design: Connect your own GitOps repo\n\nExemplar: `cmd/cli/agent.go`\n\n## Reuse analysis\n| Capability | Choice | Abstraction |\n|--|--|--|\n| clone/inspect repo | reuse | `internal/gitutil` |\n| write files atomically | **extract** | `gitutil.RepoWriter` |\n")
+w("design.md", """# Design: Connect your own GitOps repo
+Spec: ./spec.md · Exemplar feature: `cmd/cli/agent.go`
+
+## Overview
+A new `connect` CLI command detects the layout of the user's GitOps repo, writes the manifests
+through an extracted `RepoWriter`, and prints the manual steps it can't do itself.
+
+## Diagrams
+
+Architecture and placement (new in blue, changed dashed):
+
+```mermaid
+flowchart LR
+  subgraph cli[cmd/cli]
+    connect[connect command]:::new
+  end
+  subgraph internal[internal]
+    detector[gitops.Detector]:::new
+    writer[gitutil.RepoWriter]:::new
+    gitutil[gitutil.Clone]:::existing
+  end
+  repo[(user's GitOps repo)]
+  connect --> detector
+  connect --> writer
+  detector --> gitutil
+  writer --> repo
+  gitutil --> repo
+  classDef new fill:#2d6cdf,stroke:#2d6cdf,color:#fff
+  classDef existing fill:#555,stroke:#777,color:#fff
+```
+
+Interfaces and implementations:
+
+```mermaid
+classDiagram
+  class Detector {
+    <<interface>>
+    +Detect(ctx, dir) Layout
+  }
+  class RepoWriter {
+    <<interface>>
+    +Write(ctx, files) error
+  }
+  class fluxDetector
+  class argoDetector
+  class fsWriter
+  Detector <|.. fluxDetector
+  Detector <|.. argoDetector
+  RepoWriter <|.. fsWriter
+  ConnectCmd --> Detector
+  ConnectCmd --> RepoWriter
+```
+
+Main flow:
+
+```mermaid
+sequenceDiagram
+  actor U as User
+  participant C as connect
+  participant D as Detector
+  participant W as RepoWriter
+  U->>C: patch connect --repo ./gitops
+  C->>D: Detect(ctx, dir)
+  alt layout found
+    D-->>C: Layout{Flux, clusters/}
+    C->>W: Write(ctx, manifests)
+    W-->>C: ok
+    C-->>U: files written + next steps
+  else unknown layout
+    D-->>C: ErrUnknownLayout
+    C-->>U: explain and exit 2
+  end
+```
+
+## Interfaces & contracts
+
+```go
+// Detector finds how a GitOps repo is laid out.
+type Detector interface {
+	Detect(ctx context.Context, dir string) (Layout, error)
+}
+
+// RepoWriter writes files into a repo atomically.
+type RepoWriter interface {
+	Write(ctx context.Context, files []File) error
+}
+
+var ErrUnknownLayout = errors.New("unknown gitops layout")
+```
+
+```protobuf
+message ConnectRequest {
+  // Absolute path of the user's GitOps checkout.
+  string repo_dir = 1 [(buf.validate.field).string.min_len = 1];
+  bool yes = 2;
+}
+```
+
+## Reuse analysis
+| Capability | Choice | Abstraction |
+|--|--|--|
+| clone/inspect repo | reuse | `internal/gitutil` |
+| write files atomically | **extract** | `gitutil.RepoWriter` |
+""")
 w("plan.md", """
 # Plan: Connect your own GitOps repo
 ## Slice 0 — Contracts
