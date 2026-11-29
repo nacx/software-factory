@@ -30,7 +30,7 @@ phase: review
 gates: { spec: approved, design: approved, plan: approved }
 branch: gitops-connect
 base: 4f2a9c1
-worktree: /Users/nacx/src/git-worktrees/patch-service-gitops-connect
+worktree: /home/dev/src/patch-service-gitops-connect
 slice:
 review_round: 3
 max_rounds: 10

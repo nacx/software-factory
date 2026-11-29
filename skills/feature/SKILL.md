@@ -37,9 +37,13 @@ checkout is never read or changed by a feature, so it needs no preflight (only o
 1. Propose a short kebab-case slug (≤ 4 words) and title, and confirm them with the user. Don't start
    the spec interview yet: it happens in the worktree session.
 2. `python3 $F worktree <slug>` (add `--branch <b>` if the user wants another branch name). It fetches
-   and creates `~/src/git-worktrees/<REPO>-<branch>` (the `git wta` location) on a new branch cut from
-   `origin/<default>`, so the main checkout's branch and dirty state don't matter. Exit 3 means the
-   branch or worktree already exists: ask whether to reuse it (`--reuse`) or pick another slug.
+   and runs plain `git worktree add` (no aliases needed) to create `<base>/<REPO>-<branch>` on a new
+   branch cut from `origin/<default>`, so the main checkout's branch and dirty state don't matter.
+   `<base>` is `FACTORY_WORKTREE_BASE`, else `git config factory.worktreeBase`, else the main
+   checkout's parent directory; the output's `location` says which. Exit 3 means the branch or
+   worktree already exists: ask whether to reuse it (`--reuse`) or pick another slug.
+   If the user wants the worktree somewhere else, or already made one themselves, pass
+   `--path <dir>`: an existing worktree of this repo is adopted as is (its branch is kept).
    Mention it if `fetched` is false (offline: the base is the last fetched state).
 3. Create `FEATURE/` with `state.md` (per the protocol: `phase: spec`, `branch`, `worktree`, `base` from
    the command's output), and empty `settled.md` and `learnings-inbox.md`. Emit `note text="worktree created"`.
@@ -47,10 +51,13 @@ checkout is never read or changed by a feature, so it needs no preflight (only o
    about scope, preferences or constraints. First step: "Run the spec phase."
 5. Continue in a **new session in the worktree** (don't bind this session to the feature: it stays
    free to start other features):
-   - In Herdr: `python3 $F herdr open-worktree <slug>`. It opens the worktree as a space nested under the
-     repo, starts `claude "/factory:feature <slug>"` there, and opens the dashboard in that space.
-   - Outside Herdr: print `cd <worktree> && claude "/factory:feature <slug>"` (add
-     `--plugin-dir <plugin root>` when the plugin isn't installed but loaded from its checkout).
+   - If `python3 $F herdr detect` succeeds (optional integration): `python3 $F herdr open-worktree <slug>`.
+     It opens the worktree as a space nested under the repo, starts `claude "/factory:feature <slug>"`
+     there, and opens the dashboard in that space.
+   - Otherwise (the default): print the command for the user to run in a new terminal:
+     `cd <worktree> && claude "/factory:feature <slug>"` (add `--plugin-dir <plugin root>` when the
+     plugin isn't installed but loaded from its checkout). A bare `claude` there works too: the
+     `SessionStart` hook recognises the feature worktree.
 
    Tell the user in one line where the feature continues, then **stop**. This session is free to start
    another feature.
@@ -70,7 +77,8 @@ Every time the conductor runs in the worktree session (new or resumed):
 1. `python3 $F session <slug> ${CLAUDE_SESSION_ID}`
 2. If `python3 $F herdr detect` succeeds: `python3 $F herdr dashboard <slug>` (it reuses an existing
    tab) and tell the user in one line that the live dashboard is in the "factory: <slug>" tab. Outside
-   Herdr, say nothing about it.
+   Herdr, say nothing about dashboards: progress is reported in the session, and `/factory:feature status`
+   lists every feature's phase.
 
 ## 6. Run the phases
 

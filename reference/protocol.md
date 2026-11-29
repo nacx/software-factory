@@ -114,7 +114,9 @@ Event emission is best-effort: never let a failing `event` call stop the phase.
 
 ## Herdr integration (optional)
 
-`python3 $F herdr detect` exits 0 when running inside Herdr. When it does:
+Herdr is never required. Everything the factory does works in a plain terminal; Herdr only adds the
+nested worktree spaces and the live dashboard. `python3 $F herdr detect` exits 0 when running inside
+Herdr. When it does:
 - `python3 $F herdr dashboard <slug>` opens (or reuses) the live dashboard tab for the feature in the
   current space, without stealing focus.
 - `python3 $F herdr open-worktree <slug>` opens the feature worktree as a Herdr space (nested under the

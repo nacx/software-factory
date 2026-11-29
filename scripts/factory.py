@@ -3,7 +3,7 @@
 
   paths [brain|global|all]             storage locations (brain is shared by all worktrees)
   preflight [--ff]                     main checkout: on default branch, clean, up to date with origin (onboarding)
-  worktree <slug> [--branch b] [--reuse]  fetch, then create the feature worktree from origin/<default>
+  worktree <slug> [--branch b] [--path dir] [--reuse]  create (or adopt) the feature worktree from origin/<default>
   sync <slug> [--ff]                   is the feature worktree behind origin/<default>? fast-forward if safe
   event <slug> <type> [k=v ...]        append an event to the feature's events.jsonl
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
@@ -16,7 +16,7 @@
                                        the human, review round progress and the next action (any phase)
   transcript <jsonl> <out.md>          render a subagent transcript as markdown
   render-md <file.md> [--theme dark|light]  split markdown into text + rendered Mermaid PNGs (dashboard)
-  herdr detect | install-mod | dashboard <slug> | open-worktree <slug>
+  herdr detect | install-mod | dashboard <slug> | open-worktree <slug>   (optional; no-ops outside Herdr)
 """
 import json
 import os
@@ -149,8 +149,17 @@ def cmd_preflight(args):
 
 # ---------------------------------------------------------------- worktrees
 
-def worktree_base():
-    return Path(os.environ.get("FACTORY_WORKTREE_BASE", Path.home() / "src" / "git-worktrees"))
+def worktree_base(main):
+    """Where feature worktrees go, as <base>/<repo>-<branch>. First match wins:
+    FACTORY_WORKTREE_BASE, `git config factory.worktreeBase`, else next to the main checkout
+    (the `git worktree add ../<repo>-<branch>` convention)."""
+    env = os.environ.get("FACTORY_WORKTREE_BASE")
+    if env:
+        return Path(env).expanduser(), "env FACTORY_WORKTREE_BASE"
+    cfg = git("config", "--get", "factory.worktreeBase", cwd=main).stdout.strip()
+    if cfg:
+        return Path(cfg).expanduser(), "git config factory.worktreeBase"
+    return Path(main).parent, "default (next to the main checkout)"
 
 
 def base_ref(main):
@@ -167,17 +176,35 @@ def base_ref(main):
 
 
 def cmd_worktree(args):
-    """Creates the feature worktree as soon as the slug is known, at the `git wta` location
-    (<base>/<repo>-<branch>), branched from origin/<default> rather than the main checkout's
-    HEAD: features run in parallel and the main checkout can be in any state."""
+    """Creates the feature worktree as soon as the slug is known, branched from origin/<default>
+    rather than the main checkout's HEAD: features run in parallel and the main checkout can be in
+    any state. Plain `git worktree`, no aliases needed.
+      --branch <b>   branch name (default: the slug)
+      --path <dir>   put it there instead of <base>/<repo>-<branch>; if <dir> is already a worktree
+                     of this repo (one you made yourself), adopt it as is
+      --reuse        the branch/worktree already exists: use it"""
     p = need_paths()
     main, slug = p["MAIN_ROOT"], args[0]
-    branch = args[args.index("--branch") + 1] if "--branch" in args else slug
-    wt = worktree_base() / f"{p['REPO']}-{branch}"
-    ref, db, fetched = base_ref(main)
-    out = {"branch": branch, "worktree": str(wt), "base_ref": ref, "default_branch": db, "fetched": fetched}
+    opt = lambda k: args[args.index(k) + 1] if k in args and args.index(k) + 1 < len(args) else None
+    branch = opt("--branch") or slug
     listed = git("worktree", "list", "--porcelain", cwd=main).stdout
-    wt_exists = f"worktree {wt}\n" in listed + "\n" or wt.exists()
+    known = {os.path.realpath(l[9:]) for l in listed.splitlines() if l.startswith("worktree ")}
+    if opt("--path"):
+        wt, src = Path(opt("--path")).expanduser().resolve(), "--path"
+        if os.path.realpath(wt) in known and os.path.realpath(wt) != os.path.realpath(main):
+            cur = git("rev-parse", "--abbrev-ref", "HEAD", cwd=str(wt)).stdout.strip()
+            out = {"branch": cur, "worktree": str(wt), "adopted": True, "location": src,
+                   "base": git("merge-base", "HEAD", base_ref(main)[0], cwd=str(wt)).stdout.strip()
+                   or git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip()}
+            print(json.dumps(out, indent=2))
+            return
+    else:
+        root, src = worktree_base(main)
+        wt = root / f"{p['REPO']}-{branch}"
+    ref, db, fetched = base_ref(main)
+    out = {"branch": branch, "worktree": str(wt), "location": src, "base_ref": ref,
+           "default_branch": db, "fetched": fetched}
+    wt_exists = os.path.realpath(wt) in known or wt.exists()
     br_exists = git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=main).returncode == 0
     if wt_exists or br_exists:
         out["exists"] = {"worktree": wt_exists, "branch": br_exists}

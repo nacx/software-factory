@@ -17,8 +17,7 @@ Optional, each one adds something but nothing breaks without it:
 | Tool | What it adds | Without it |
 |------|--------------|------------|
 | [`gh`](https://cli.github.com) (authenticated) | Start a feature from a GitHub issue (`/factory:feature #123`) | Pass the idea as text or a doc path |
-| `git wta` / `git wtd` aliases | — (the factory creates worktrees at the same location itself) | Nothing; `git worktree remove` cleans up |
-| Herdr | Each feature worktree opens as a nested space, with a live dashboard tab | Run the printed `cd <worktree> && claude …` yourself; no dashboard |
+| Herdr | Each feature's worktree opens automatically as a space nested under the repo, running its session; a live dashboard tab per feature (phases, agents, review rounds, graph, document preview with rendered diagrams) | You open the feature's session yourself with the printed `cd <worktree> && claude …`; progress is reported in the session and by `/factory:feature status`; no dashboard |
 | [mermaid-cli](https://github.com/mermaid-js/mermaid-cli) (`mmdc`) | Mermaid diagrams in `design.md` render as images in the dashboard's document preview, and the design phase checks they render | Diagrams show as source in the dashboard; read them in any Mermaid-aware viewer (GitHub, VS Code, etc.) |
 | Your stacks' toolchains (`go`, `cargo`, `npm`, `terraform`, `buf`, …) | Build, tests, lint and `buf breaking` checks | The factory reports which checks couldn't run |
 
@@ -93,12 +92,30 @@ The worktree handoff detects this and passes `--plugin-dir` to the worktree sess
 
 Inject extra review skills for a round: `/factory:review <slug> +code-review:medium`.
 
-## Herdr
+## Worktrees
 
-Each feature gets its own git worktree (`~/src/git-worktrees/<repo>-<slug>`, branched from
-`origin/<default>`) as soon as its slug is agreed, and every phase runs in a session there, so you can
-run several features in parallel. Inside Herdr each feature worktree opens as a space nested under the
-repo, with a live dashboard tab. Try the dashboard with mock data:
+Each feature gets its own git worktree, branched from `origin/<default>`, as soon as its slug is agreed,
+and every phase runs in a session there, so you can run several features in parallel. The factory
+creates it with plain `git worktree add`; no aliases or extra tools. It goes in
+`<base>/<repo>-<branch>`, where `<base>` is the first of:
+
+1. `FACTORY_WORKTREE_BASE` (environment variable)
+2. `git config factory.worktreeBase` (e.g. `git config --global factory.worktreeBase ~/src/git-worktrees`)
+3. the directory containing your main checkout (so `~/src/myrepo` → `~/src/myrepo-<branch>`)
+
+To place a feature's worktree yourself, or use one you already created, tell the factory the path when
+it asks for the slug (it runs `factory.py worktree <slug> --path <dir>`, adopting an existing worktree
+of the repo as is). When the feature is merged, remove it with `git worktree remove <path>`.
+
+Then open the feature's session: the factory prints `cd <worktree> && claude "/factory:feature <slug>"`
+(in Herdr it does this for you). Any `claude` session started in a feature worktree is recognised and
+can resume it with `/factory:feature`.
+
+## Herdr dashboard (optional)
+
+Inside Herdr each feature worktree opens as a space nested under the repo, with a live dashboard tab.
+Nothing needs configuring: the factory detects Herdr and installs its dashboard mod itself. Outside Herdr
+all of this is skipped. Try the dashboard with mock data:
 
 ```
 python3 scripts/demo.py /tmp/factory-demo   # prints the feature dir
