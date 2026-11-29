@@ -1,6 +1,7 @@
 // Software factory live dashboard for one feature.
 // props: { feature: "<brain>/features/<slug>", plugin: "<plugin root>" }
 //    or   { doc: "<file.md>", plugin, title }: a full-tab document preview (Mermaid rendered).
+//    plus { tour: true, tour_speed: 1 } plays a scripted walkthrough (used to record the README video).
 // Data comes from `factory.py snapshot` (state.md, plan.md, review rounds, events.jsonl written by
 // the factory skills and its Claude Code hooks). Left: the run. Right: the selected artifact/report.
 
@@ -18,6 +19,7 @@ const LANG = { typescript: "js", ts: "js", tsx: "js", javascript: "js", jsx: "js
   rust: "rs", python: "py", bash: "sh", shell: "sh", zsh: "sh", console: "sh", yml: "yaml", toml: "yaml",
   jsonc: "json", terraform: "tf", protobuf: "proto", proto3: "proto" };
 const CODE_LINE = 18, CODE_PAD = 20;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 // Splits Markdown into runs of text, fenced code blocks and ```mermaid diagrams (numbered in order,
 // matching the order `factory.py render-md` renders them in).
@@ -61,7 +63,11 @@ function secs(n) {
   return h < 24 ? `${h}h${String(m).padStart(2, "0")}m` : `${Math.floor(h / 24)}d${h % 24}h`;
 }
 function hhmm(iso) {
-  try { return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); } catch { return ""; }
+  // Formatted by hand: the script engine ignores toLocale*String options.
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  const p2 = (n) => String(n).padStart(2, "0");
+  return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
 }
 
 export default class FactoryDashboard extends View {
@@ -81,6 +87,7 @@ export default class FactoryDashboard extends View {
     this.load(cx);
     if (checking()) return;
     cx.timer.every(2000, (cx) => this.load(cx));
+    if (props()?.tour) this.startTour(cx);
   }
 
   feature() { return props()?.feature ?? ""; }
@@ -194,8 +201,8 @@ export default class FactoryDashboard extends View {
       .when(Boolean(extra), (el) => el.child(div().text_size(11).text_color(t.muted).child(extra)));
   }
   link(t, id, label, onClick) {
-    return div().id(id).text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); }).child(label);
+    return this.hot(div().id(id).px(4).rounded(4).border(1).border_color(alpha(t.border, "00")).text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); }).child(label), id, t);
   }
 
   // ---------------------------------------------------------------- sections
@@ -231,7 +238,7 @@ export default class FactoryDashboard extends View {
     const node = (p) => {
       const col = c[p.status] ?? t.dim;
       const live = p.status === "active" && s.running > 0;
-      return v_flex().id(`ph-${p.id}`).flex_1().min_w(0).items_center().gap(5).py(8).rounded(8)
+      return this.hot(v_flex().id(`ph-${p.id}`).flex_1().min_w(0).items_center().gap(5).py(8).rounded(8).border(1).border_color(alpha(t.border, "00"))
         .cursor_pointer().hover((x) => x.bg(t.hover))
         .tooltip(p.artifact ? `Open ${base(p.artifact)}` : "No artifact yet")
         .on_click((_e, cx) => p.artifact && this.show(PHASE_LABEL[p.id], p.artifact, cx))
@@ -241,7 +248,7 @@ export default class FactoryDashboard extends View {
           .child(live ? div().frames(SPIN, 90).text_color(col) : div().child(p.status === "done" ? "✓" : p.status === "waiting" ? "!" : "·")))
         .child(div().text_size(12).font_semibold().text_color(p.status === "pending" ? t.dim : t.foreground).child(PHASE_LABEL[p.id]))
         .child(div().text_size(10.5).text_color(p.status === "waiting" ? c.waiting : t.dim).truncate().child(extra(p) || " "))
-        .child(div().text_size(10.5).font_family("monospace").text_color(t.muted).child(s.durations?.phases?.[p.id] ? secs(s.durations.phases[p.id].wall) : " "));
+        .child(div().text_size(10.5).font_family("monospace").text_color(t.muted).child(s.durations?.phases?.[p.id] ? secs(s.durations.phases[p.id].wall) : " ")), `ph-${p.id}`, t);
     };
     const parts = [];
     s.phases.forEach((p, i) => {
@@ -356,9 +363,9 @@ export default class FactoryDashboard extends View {
   graph(t, c) {
     const g = this.snap.graph ?? { columns: [], edges: [] };
     if (!g.columns.length) return this.card(t, "graph").child(div().text_size(12).text_color(t.muted).child("No agents yet."));
-    const seg = (id, label) => div().id(`gv-${id}`).px(9).h(22).rounded(5).flex().items_center().cursor_pointer()
+    const seg = (id, label) => this.hot(div().id(`gv-${id}`).border(1).border_color(alpha(t.border, "00")).px(9).h(22).rounded(5).flex().items_center().cursor_pointer()
       .bg(this.gview === id ? t.hover : t.chrome).text_size(11.5).text_color(this.gview === id ? t.foreground : t.muted)
-      .on_click((_e, cx) => { this.gview = id; this.focus = null; cx.notify(); }).child(label);
+      .on_click((_e, cx) => { this.gview = id; this.focus = null; cx.notify(); }).child(label), `gv-${id}`, t);
     const nodes = g.columns.flatMap((col) => col.nodes);
     const body = this.gview === "lanes" ? this.graphLanes(t, c, g) : this.gview === "loop" ? this.graphLoop(t, c, g) : this.graphFlow(t, c, g);
     return this.card(t, "graph")
@@ -483,11 +490,12 @@ export default class FactoryDashboard extends View {
   }
 
   canvas(t, id, W, H, children, scroll) {
-    const inner = div().id(`${id}-canvas`).relative().w(W).h(H).flex_none()
+    if (this.tourV) this.tourW = W;
+    const inner = div().id(`${id}-canvas`).relative().w(W).h(H).flex_none().when(Boolean(this.tourV), (el) => el.left(-(this.tourX ?? 0)))
       .on_click((_e, cx) => { if (this.focus) { this.focus = null; cx.notify(); } })
       .children(children);
     const sc = h_flex().id(`${id}-scroll`).w_full().overflow_x_scrollbar();
-    return (scroll ? sc.track_scroll(scroll) : sc).child(inner).child(div().id(`${id}-end`).flex_none().w(1).h(1));
+    return (scroll || this.tourV ? sc.track_scroll(scroll ?? this.gscroll) : sc).child(inner).child(div().id(`${id}-end`).flex_none().w(1).h(1));
   }
 
   // ---- Flow: one column per stage, left → right; stage bands on top; auto-scrolls to the live end.
@@ -606,7 +614,7 @@ export default class FactoryDashboard extends View {
       { id: "appr", label: "Approver", sub: last ? `round ${last.n}: ${last.decision}` : "—", x: 5, y: 0, st: live(typ(/approver/)) ? "running" : count(typ(/approver/)) ? "done" : "pending", f: typ(/approver/) },
       { id: "learn", label: "Learn", sub: "you promote", x: 6, y: 0, st: ph.learn },
     ];
-    const BW = 150, BH = 52, GX = 60, GY = 70, PAD = 16;
+    const BW = 134, BH = 52, GX = 54, GY = 70, PAD = 16;
     const P = {};
     steps.forEach((st) => { P[st.id] = { x: PAD + st.x * (BW + GX), y: PAD + 22 + st.y * (BH + GY) }; });
     const W = PAD * 2 + 7 * BW + 6 * GX, H = PAD * 2 + 22 + 2 * BH + GY + 40;
@@ -715,7 +723,7 @@ export default class FactoryDashboard extends View {
         .child(div().text_size(11).font_semibold().text_color(t.foreground).child((PHASE_LABEL[g.phase] ?? g.phase).toUpperCase()))
         .child(div().text_size(11).text_color(t.dim).child(p ? `${secs(p.wall)} · agents ${secs(p.agents)} · waiting on you ${secs(p.human)}` : "")));
       [...g.evs].reverse().forEach((e, i) => rows.push(h_flex().id(`ev-${gi}-${i}`).gap(10).items_start()
-        .child(div().w(118).flex_none().text_size(11).font_family("monospace").text_color(t.dim).child(`${new Date(e.ts).toLocaleDateString([], { month: "short", day: "numeric" })} ${hhmm(e.ts)}`))
+        .child(div().w(118).flex_none().text_size(11).font_family("monospace").text_color(t.dim).child(`${MONTHS[new Date(e.ts).getMonth()]} ${new Date(e.ts).getDate()} ${hhmm(e.ts)}`))
         .child(div().flex_1().text_size(12).text_color(noise.has(e.type) || e.type === "agent_launch" ? t.muted : t.foreground).child(label(e)))));
     });
     return this.card(t, "timeline")
@@ -733,14 +741,14 @@ export default class FactoryDashboard extends View {
       div().id(`art-${a.name}`).px(8).h(22).rounded(5).border(1).border_color(this.sel?.path === a.path ? t.accent : t.border)
         .text_size(11).text_color(t.muted).flex().items_center().cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => this.show(a.name, a.path, cx)).child(a.name)));
+        .on_click((_e, cx) => this.show(a.name, a.path, cx)).child(a.name)).map((el, i) => this.hot(el, `art-${this.snap.artifacts[i].name}`, t)));
   }
 
   tabs(t) {
-    const tab = (id, label) => div().id(`tab-${id}`).px(10).h(26).rounded(6).flex().items_center().cursor_pointer()
+    const tab = (id, label) => this.hot(div().id(`tab-${id}`).border(1).border_color(alpha(t.border, "00")).px(10).h(26).rounded(6).flex().items_center().cursor_pointer()
       .bg(this.tab === id ? t.hover : t.chrome).text_size(12)
       .text_color(this.tab === id ? t.foreground : t.muted)
-      .on_click((_e, cx) => { this.tab = id; cx.notify(); }).child(label);
+      .on_click((_e, cx) => { this.tab = id; cx.notify(); }).child(label), `tab-${id}`, t);
     return h_flex().gap(4).child(tab("run", "Run")).child(tab("graph", "Graph")).child(tab("agents", "Agents")).child(tab("timeline", "Timeline"));
   }
 
@@ -757,8 +765,11 @@ export default class FactoryDashboard extends View {
           .child(this.link(t, "v-close", "✕", (cx) => { this.dropDoc(this.sel); this.sel = null; cx.notify(); }))))
       .child(s.text == null
         ? div().p(20).text_color(t.dim).child("Not written yet.")
-        : div().id("v-scroll").flex_1().min_h(0).overflow_y_scrollbar()
-          .child(this.doc(t, s)));
+        : this.tourD
+          ? div().id("v-scroll").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.tourD)
+            .child(div().relative().top(-this.tourDY).child(this.doc(t, s)))
+          : div().id("v-scroll").flex_1().min_h(0).overflow_y_scrollbar()
+            .child(this.doc(t, s)));
   }
 
   // The document: Markdown runs, code blocks as read-only coloured code views, and each
@@ -790,6 +801,58 @@ export default class FactoryDashboard extends View {
     }));
   }
 
+  // ---- Tour: a scripted walkthrough of every screen. Scrolling is simulated by shifting the
+  // content inside its (non-scrolled) scroll area, since scroll areas can't be moved smoothly.
+  startTour(cx) {
+    this.autoscroll = false;
+    this.tourV = ScrollHandle.new();   // left column
+    this.tourD = ScrollHandle.new();   // document viewer
+    this.tourY = 0; this.tourDY = 0; this.tourX = 0;
+    const speed = Number(props()?.tour_speed ?? 1);
+    const ease = (u) => (u < 0 ? 0 : u > 1 ? 1 : u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
+    const maxY = (h) => { try { return Math.max(0, h.content_size().height - h.viewport_size().height); } catch { return 0; } };
+    const maxX = () => { try { return Math.max(0, (this.tourW ?? 0) - this.gscroll.viewport_size().width); } catch { return 0; } };
+    // [start, end, action(u)] in seconds; u runs 0 → 1 across the step.
+    const steps = [
+      [0, 2.2, () => { this.tab = "run"; this.tourCap = "Run: where the feature is, what's running now, and what's next"; }],
+      [2.2, 6.7, (u) => { this.tourCap = "Run: review rounds, durations and build slices"; this.tourY = ease(u) * maxY(this.tourV); }],
+      [6.7, 8.2, (u) => { this.tourCap = "Click a phase to open its artifact…"; this.tourY = (1 - ease(u)) * maxY(this.tourV); }],
+      [8.2, 9.0, () => { this.tourY = 0; this.tourHot = "ph-design"; }],
+      [9.0, 9.1, () => { if (!this.sel || !this.sel.path.endsWith("design.md")) this.show("Design", `${this.feature()}/design.md`, cx); this.tourHot = null; }],
+      [9.1, 11.1, () => { this.tourCap = "…previewed beside the run: Mermaid diagrams rendered, code coloured"; this.tourDY = 0; }],
+      [11.1, 15.1, (u) => { this.tourDY = ease(u) * maxY(this.tourD); }],
+      [15.1, 15.9, () => { this.tourHot = "v-close"; this.tourCap = "Close the preview"; }],
+      [15.9, 16.0, () => { this.dropDoc(this.sel); this.sel = null; this.tourHot = "tab-graph"; }],
+      [16.0, 16.8, () => { this.tourCap = "Graph: every agent and hand-off"; }],
+      [16.8, 16.9, () => { this.tab = "graph"; this.gview = "loop"; this.tourHot = null; this.tourX = 0; }],
+      [16.9, 20.4, () => { this.tourCap = "Loop: the whole factory, with the FIX loop between approver and implementer"; }],
+      [20.4, 21.0, () => { this.tourHot = "gv-flow"; }],
+      [21.0, 25.8, (u) => { this.gview = "flow"; this.tourHot = null; this.tourCap = "Flow: one stage per column, left to right (follows the live end when running)"; this.tourX = ease(Math.max(0, u * 1.15 - 0.1)) * maxX(); }],
+      [25.8, 26.4, () => { this.tourHot = "gv-lanes"; }],
+      [26.4, 30.0, (u) => { if (this.gview !== "lanes") this.tourX = 0; this.gview = "lanes"; this.tourHot = null; this.tourCap = "Swimlanes: one row per role"; this.tourX = ease(Math.max(0, u * 1.3 - 0.15)) * maxX(); }],
+      [30.0, 30.6, () => { this.tourHot = "tab-agents"; }],
+      [30.6, 34.9, (u) => { this.tab = "agents"; this.tourHot = null; this.tourCap = "Agents: every subagent, its role, duration, report and transcript"; this.tourY = ease(Math.max(0, u * 1.25 - 0.2)) * maxY(this.tourV); }],
+      [34.9, 35.5, () => { this.tourHot = "tab-timeline"; this.tourY = 0; }],
+      [35.5, 39.9, (u) => { this.tab = "timeline"; this.tourHot = null; this.tourCap = "Timeline: the whole run, event by event"; this.tourY = ease(Math.max(0, u * 1.25 - 0.2)) * maxY(this.tourV); }],
+      [39.9, 41.9, () => { this.tourCap = "Software factory · live dashboard in Herdr"; }],
+    ];
+    let t0 = null;
+    cx.timer.every(33, (cx) => {
+      if (!this.snap) return;
+      if (t0 === null) {
+        t0 = Date.now();
+        // Lets a recorder sync to the tour's clock.
+        if (props()?.tour_mark) exec("touch", [props().tour_mark]).catch(() => {});
+      }
+      const now = (Date.now() - t0) / 1000 * speed;
+      for (const [a, b, f] of steps) if (now >= a) f(Math.min(1, (now - a) / (b - a)));
+      cx.notify();
+    });
+  }
+  hot(el, id, t) {
+    return this.tourHot === id ? el.bg(alpha(t.accent, "33")).border_color(t.accent) : el;
+  }
+
   render() {
     const t = theme();
     const c = this.colors(t);
@@ -802,16 +865,27 @@ export default class FactoryDashboard extends View {
     const body = this.tab === "graph" ? [this.graph(t, c)]
       : this.tab === "agents" ? [this.agentList(t, c)]
       : this.tab === "timeline" ? [this.timeline(t)]
-      : [this.pipeline(t, c), this.now(t, c), this.durations(t, c), this.build(t, c), this.review(t, c)].filter(Boolean);
+      : (this.snap.state.phase === "review" || this.snap.state.phase === "learn" || this.snap.state.phase === "done"
+          // The live phase's section first: review rounds while reviewing, slices while building.
+          ? [this.pipeline(t, c), this.now(t, c), this.review(t, c), this.durations(t, c), this.build(t, c)]
+          : [this.pipeline(t, c), this.now(t, c), this.build(t, c), this.review(t, c), this.durations(t, c)]).filter(Boolean);
     const left = v_flex().id("left").flex_1().h_full().min_w(0).min_h(0)
       .child(this.header(t, c))
       .child(h_flex().px(16).py(8).gap(12).items_center().border_b(1).border_color(t.border)
         .child(this.tabs(t)).child(div().flex_1()).child(this.artifacts(t)))
-      .child(div().id("left-scroll").flex_1().min_h(0).overflow_y_scrollbar()
-        .child(v_flex().p(14).gap(12).children(body)))
+      .child(this.tourV
+        ? div().id("left-scroll").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.tourV)
+          .child(v_flex().relative().top(-this.tourY).p(14).gap(12).children(body))
+        : div().id("left-scroll").flex_1().min_h(0).overflow_y_scrollbar()
+          .child(v_flex().p(14).gap(12).children(body)))
       .when(Boolean(this.error), (el) => el.child(div().px(16).py(6).text_size(11).text_color(c.fail).child(this.error)));
-    return h_flex().size_full().items_start().bg(t.surface ?? t.chrome)
+    const main = h_flex().size_full().items_start().bg(t.surface ?? t.chrome)
       .child(left)
       .when(Boolean(this.sel), (el) => el.child(this.viewer(t)));
+    if (!this.tourCap) return main;
+    return div().relative().size_full().child(main)
+      .child(h_flex().absolute().left(0).bottom(18).w_full().justify_center()
+        .child(div().px(16).py(8).rounded(10).bg(alpha(t.chrome, "f2")).border(1).border_color(t.accent)
+          .text_size(14).font_semibold().text_color(t.foreground).child(this.tourCap)));
   }
 }

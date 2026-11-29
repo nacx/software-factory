@@ -1,9 +1,16 @@
 # Software Factory (`factory` plugin)
 
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-D22128)](LICENSE)
+[![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757)](https://code.claude.com)
+![Python 3.9+ (stdlib only)](https://img.shields.io/badge/python-3.9%2B_%C2%B7_stdlib_only-3776AB?logo=python&logoColor=white)
+![Herdr dashboard (optional)](https://img.shields.io/badge/Herdr-live_dashboard_(optional)-8957e5)
+
 A Claude Code plugin that drives a feature end-to-end on a codebase with an established architecture:
 **spec → design → plan → build → review → learn**, with human gates on spec, design and plan, an
 autonomous build/review/fix loop, and a per-project "brain" that accumulates architecture knowledge and
 learnings across features.
+
+![The factory's live dashboard: the Loop graph](docs/images/dashboard-loop.png)
 
 ## Requirements
 
@@ -115,7 +122,17 @@ can resume it with `/factory:feature`.
 
 Inside Herdr each feature worktree opens as a space nested under the repo, with a live dashboard tab.
 Nothing needs configuring: the factory detects Herdr and installs its dashboard mod itself. Outside Herdr
-all of this is skipped. Try the dashboard with mock data:
+all of this is skipped.
+
+The **Graph → Loop** view (the screenshot at the top) shows the factory as one diagram, with live
+counters and the FIX loop between the approver and the implementer; Flow and Swimlanes show every agent
+and hand-off over time.
+
+The **Run** view shows where the feature is in the lifecycle, what is running now and what comes next,
+and every review round with its verdict and findings. Click any phase or artifact to read it beside the
+run, with Mermaid diagrams rendered and code coloured. See the [dashboard tour](#dashboard-tour) at the end.
+
+Try the dashboard with mock data:
 
 ```
 python3 scripts/demo.py /tmp/factory-demo   # prints the feature dir
@@ -123,6 +140,13 @@ herdr-app do tab.new '{"mod":"factory-dashboard","name":"factory demo","props":{
 ```
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the design and decision log.
+
+## Dashboard tour
+
+A 30-second walkthrough of the dashboard on the demo feature: the Run view, the design preview, the
+three graph layouts, agents and timeline.
+
+[▶ Watch the dashboard tour (MP4, 30 s)](docs/images/dashboard-tour.mp4)
 
 ## License
 
