@@ -105,15 +105,21 @@ export default class FactoryDashboard extends View {
         try { text = await readTextFile(sel.path); } catch {}
         if (sel !== this.sel) return;
         const theme = isDark(theme_()) ? "dark" : "light";
-        if (text !== sel.text || theme !== sel.theme) { this.setDoc(sel, text); sel.diagrams = null; cx.notify(); }
-        if (sel.parts?.some((p) => p.kind === "mermaid") && !sel.diagrams && !sel.rendering) {
+        if (text !== sel.text || theme !== sel.theme) { this.setDoc(sel, text); sel.diagrams = null; sel.renderFailedAt = null; cx.notify(); }
+        // A render that failed because mermaid-cli was missing (or the call itself failed) is retried
+        // every 10s, so installing it takes effect without reopening; syntax errors wait for an edit.
+        const retry = sel.diagrams && sel.renderFailedAt && Date.now() - sel.renderFailedAt > 10000;
+        if (sel.parts?.some((p) => p.kind === "mermaid") && (!sel.diagrams || retry) && !sel.rendering) {
           sel.rendering = true;
           cx.notify();
           try {
             const r = await exec("python3", [`${this.plugin()}/scripts/factory.py`, "render-md", sel.path, "--theme", theme], { timeout: 180000 });
-            if (r.code === 0) sel.diagrams = JSON.parse(r.stdout).segments.filter((g) => g.kind !== "md");
-            else sel.diagrams = [], sel.renderError = (r.stderr || r.stdout).trim();
-          } catch (e) { sel.diagrams = []; sel.renderError = String(e); }
+            if (r.code === 0) {
+              sel.diagrams = JSON.parse(r.stdout).segments.filter((g) => g.kind !== "md");
+              sel.renderError = null;
+              sel.renderFailedAt = sel.diagrams.some((g) => g.missing) ? Date.now() : null;
+            } else { sel.diagrams = []; sel.renderError = (r.stderr || r.stdout).trim(); sel.renderFailedAt = Date.now(); }
+          } catch (e) { sel.diagrams = []; sel.renderError = String(e); sel.renderFailedAt = Date.now(); }
           sel.rendering = false;
           cx.notify();
         }

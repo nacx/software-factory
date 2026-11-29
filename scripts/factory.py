@@ -998,6 +998,7 @@ def render_mermaid(code, theme):
         mmdc = mmdc_bin()
         if not mmdc:
             seg["error"] = "Install mermaid-cli to render diagrams: npm install -g @mermaid-js/mermaid-cli"
+            seg["missing"] = True
             return seg
         out.parent.mkdir(parents=True, exist_ok=True)
         src, cfg = out.with_suffix(".mmd"), out.with_suffix(".json")
