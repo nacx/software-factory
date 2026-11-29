@@ -7,10 +7,42 @@ learnings across features.
 
 ## Install
 
+From a terminal (installs for your user, so it works in every project and its feature worktrees):
+
 ```
-/plugin marketplace add ~/src/software-factory
+claude plugin marketplace add nacx/software-factory
+claude plugin install factory@software-factory
+```
+
+Or from inside Claude Code:
+
+```
+/plugin marketplace add nacx/software-factory
 /plugin install factory@software-factory
 ```
+
+## Update
+
+```
+claude plugin marketplace update software-factory
+claude plugin update factory@software-factory
+```
+
+Then restart open Claude sessions (including the ones in feature worktrees): a running session keeps the
+version it started with. The Herdr dashboard mod is reinstalled automatically when it changes. Your
+project brains (`.factory/`) are not touched by updates.
+
+## Develop
+
+To work on the factory itself, clone it and load it from the checkout instead of the installed copy, so
+edits apply on the next session without updating:
+
+```
+git clone git@github.com:nacx/software-factory.git
+claude --plugin-dir ./software-factory
+```
+
+The worktree handoff detects this and passes `--plugin-dir` to the worktree session too.
 
 ## Use
 
