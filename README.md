@@ -1,9 +1,9 @@
 # Software Factory (`factory` plugin)
 
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-D22128)](LICENSE)
 [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757)](https://code.claude.com)
-![Python 3.9+ (stdlib only)](https://img.shields.io/badge/python-3.9%2B_%C2%B7_stdlib_only-3776AB?logo=python&logoColor=white)
 ![Herdr dashboard (optional)](https://img.shields.io/badge/Herdr-live_dashboard_(optional)-8957e5)
+![Python 3.9+ (stdlib only)](https://img.shields.io/badge/python-3.9%2B_%C2%B7_stdlib_only-2ea44f?logo=python&logoColor=white)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-8A2F83)](LICENSE)
 
 A Claude Code plugin that drives a feature end-to-end on a codebase with an established architecture:
 **spec → design → plan → build → review → learn**, with human gates on spec, design and plan, an
@@ -11,6 +11,33 @@ autonomous build/review/fix loop, and a per-project "brain" that accumulates arc
 learnings across features.
 
 ![The factory's live dashboard: the Loop graph](docs/images/dashboard-loop.png)
+
+## Install
+
+From a terminal (installs for your user, so it works in every project and its feature worktrees):
+
+```
+claude plugin marketplace add nacx/software-factory
+claude plugin install factory@software-factory
+```
+
+Or from inside Claude Code:
+
+```
+/plugin marketplace add nacx/software-factory
+/plugin install factory@software-factory
+```
+
+## Update
+
+```
+claude plugin marketplace update software-factory
+claude plugin update factory@software-factory
+```
+
+Then restart open Claude sessions (including the ones in feature worktrees): a running session keeps the
+version it started with. The Herdr dashboard mod is reinstalled automatically when it changes. Your
+project brains (`.factory/`) are not touched by updates.
 
 ## Requirements
 
@@ -48,33 +75,6 @@ printf 'flowchart LR\n  a --> b\n' > /tmp/t.mmd && mmdc -i /tmp/t.mmd -o /tmp/t.
 
 The dashboard finds `mmdc` on `PATH` (or `FACTORY_MMDC=/path/to/mmdc`). Rendered diagrams are cached
 in `~/.config/herdr-app/factory-diagrams/`.
-
-## Install
-
-From a terminal (installs for your user, so it works in every project and its feature worktrees):
-
-```
-claude plugin marketplace add nacx/software-factory
-claude plugin install factory@software-factory
-```
-
-Or from inside Claude Code:
-
-```
-/plugin marketplace add nacx/software-factory
-/plugin install factory@software-factory
-```
-
-## Update
-
-```
-claude plugin marketplace update software-factory
-claude plugin update factory@software-factory
-```
-
-Then restart open Claude sessions (including the ones in feature worktrees): a running session keeps the
-version it started with. The Herdr dashboard mod is reinstalled automatically when it changes. Your
-project brains (`.factory/`) are not touched by updates.
 
 ## Develop
 
