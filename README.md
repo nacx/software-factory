@@ -130,7 +130,7 @@ and hand-off over time.
 
 The **Run** view shows where the feature is in the lifecycle, what is running now and what comes next,
 and every review round with its verdict and findings. Click any phase or artifact to read it beside the
-run, with Mermaid diagrams rendered and code coloured. See the [dashboard tour](#dashboard-tour) at the end.
+run, with Mermaid diagrams rendered and code coloured. See the [dashboard tour](#dashboard-tour) below.
 
 Try the dashboard with mock data:
 
@@ -139,14 +139,16 @@ python3 scripts/demo.py /tmp/factory-demo   # prints the feature dir
 herdr-app do tab.new '{"mod":"factory-dashboard","name":"factory demo","props":{"feature":"<feature dir>","plugin":"'$PWD'"}}'
 ```
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the design and decision log.
-
-## Dashboard tour
+### Dashboard tour
 
 A 30-second walkthrough of the dashboard on the demo feature: the Run view, the design preview, the
 three graph layouts, agents and timeline.
 
 https://github.com/user-attachments/assets/46a7504f-9995-435e-a6d8-2bfea6f5586e
+
+## Design
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the design and decision log.
 
 ## License
 
