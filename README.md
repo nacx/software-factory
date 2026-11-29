@@ -1,7 +1,7 @@
 # Software Factory (`factory` plugin)
 
 [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757)](https://code.claude.com)
-![Herdr dashboard (optional)](https://img.shields.io/badge/Herdr-live_dashboard_(optional)-8957e5)
+[![Herdr dashboard (optional)](https://img.shields.io/badge/Herdr-live_dashboard_(optional)-8957e5)](https://herdr.dev)
 ![Python 3.9+ (stdlib only)](https://img.shields.io/badge/python-3.9%2B_%C2%B7_stdlib_only-2ea44f?logo=python&logoColor=white)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-8A2F83)](LICENSE)
 
@@ -51,7 +51,7 @@ Optional, each one adds something but nothing breaks without it:
 | Tool | What it adds | Without it |
 |------|--------------|------------|
 | [`gh`](https://cli.github.com) (authenticated) | Start a feature from a GitHub issue (`/factory:feature #123`) | Pass the idea as text or a doc path |
-| Herdr | Each feature's worktree opens automatically as a space nested under the repo, running its session; a live dashboard tab per feature (phases, agents, review rounds, graph, document preview with rendered diagrams) | You open the feature's session yourself with the printed `cd <worktree> && claude …`; progress is reported in the session and by `/factory:feature status`; no dashboard |
+| [Herdr](https://herdr.dev) | Each feature's worktree opens automatically as a space nested under the repo, running its session; a live dashboard tab per feature (phases, agents, review rounds, graph, document preview with rendered diagrams) | You open the feature's session yourself with the printed `cd <worktree> && claude …`; progress is reported in the session and by `/factory:feature status`; no dashboard |
 | [mermaid-cli](https://github.com/mermaid-js/mermaid-cli) (`mmdc`) | Mermaid diagrams in `design.md` render as images in the dashboard's document preview, and the design phase checks they render | Diagrams show as source in the dashboard; read them in any Mermaid-aware viewer (GitHub, VS Code, etc.) |
 | Your stacks' toolchains (`go`, `cargo`, `npm`, `terraform`, `buf`, …) | Build, tests, lint and `buf breaking` checks | The factory reports which checks couldn't run |
 
