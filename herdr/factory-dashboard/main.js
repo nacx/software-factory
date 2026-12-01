@@ -83,6 +83,7 @@ export default class FactoryDashboard extends View {
     this.autoscroll = true;
     this.lastCols = 0;
     this.tlAll = true;        // timeline: every event, or milestones only
+    this.srcMode = Boolean(props()?.src); // document viewer: rendered (false) or Markdown source (true)
     if (props()?.doc) this.sel = { title: props().title ?? base(props().doc), path: props().doc, text: null };
     this.load(cx);
     if (checking()) return;
@@ -152,10 +153,21 @@ export default class FactoryDashboard extends View {
       catch { p.ed = EditorState.new({ ...opts, language: "txt" }); }
       sel.editors.push(p.ed);
     }
+    if (text != null) this.makeSource(sel);
   }
   dropDoc(sel) {
     for (const e of sel?.editors ?? []) { try { e.release(); } catch {} }
-    if (sel) sel.editors = [];
+    try { sel?.src?.release(); } catch {}
+    if (sel) { sel.editors = []; sel.src = null; }
+  }
+  // The Markdown source as a read-only, highlighted code view. Editor state can't be created
+  // during render, so setDoc builds it whenever the document's text changes.
+  makeSource(sel) {
+    const t = theme_();
+    sel.src = EditorState.new({ language: "markdown", value: sel.text ?? "", readonly: true, soft_wrap: true,
+      line_numbers: true, folding: false, font_size: 12,
+      syntax: { heading: t.ansi4, strong: t.ansi5, emphasis: t.ansi6, code: t.ansi2, quote: t.dim,
+        list: t.ansi3, link: t.ansi4, keyword: t.ansi5, string: t.ansi2, comment: t.dim } });
   }
 
   show(title, path, cx) {
@@ -758,18 +770,29 @@ export default class FactoryDashboard extends View {
       .child(h_flex().px(14).h(36).flex_none().items_center().gap(10).border_b(1).border_color(t.border)
         .child(div().flex_1().truncate().text_size(12).font_semibold().text_color(t.foreground).child(s.title))
         .child(div().text_size(11).text_color(t.dim).truncate().max_w(260).child(base(s.path)))
-        .when(Boolean(s.rendering), (el) => el.child(div().text_size(11).text_color(t.dim).child("rendering diagrams…")))
+        .when(Boolean(s.rendering) && !this.srcMode, (el) => el.child(div().text_size(11).text_color(t.dim).child("rendering diagrams…")))
+        .when(s.text != null, (el) => el.child(this.modeToggle(t)))
         .when(!props()?.doc, (el) => el
           .child(this.link(t, "v-tab", "Open in tab", () => run("tab.new", { mod: "factory-dashboard", name: s.title,
             props: { doc: s.path, plugin: this.plugin(), title: s.title } })))
           .child(this.link(t, "v-close", "✕", (cx) => { this.dropDoc(this.sel); this.sel = null; cx.notify(); }))))
       .child(s.text == null
         ? div().p(20).text_color(t.dim).child("Not written yet.")
+        : this.srcMode && s.src
+          ? div().id("v-src").flex_1().min_h(0).w_full().px(8).py(6).child(Editor.new(s.src).size_full())
         : this.tourD
           ? div().id("v-scroll").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.tourD)
             .child(div().relative().top(-this.tourDY).child(this.doc(t, s)))
           : div().id("v-scroll").flex_1().min_h(0).overflow_y_scrollbar()
             .child(this.doc(t, s)));
+  }
+
+  modeToggle(t) {
+    const seg = (id, label, on) => div().id(`vm-${id}`).px(8).h(20).rounded(4).flex().items_center().cursor_pointer()
+      .bg(on ? t.hover : t.chrome).text_size(11).text_color(on ? t.foreground : t.muted)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.srcMode = id === "source"; cx.notify(); }).child(label);
+    return h_flex().id("v-mode").p(2).gap(2).rounded(6).border(1).border_color(t.border).bg(t.chrome)
+      .child(seg("preview", "Preview", !this.srcMode)).child(seg("source", "Source", this.srcMode));
   }
 
   // The document: Markdown runs, code blocks as read-only coloured code views, and each
