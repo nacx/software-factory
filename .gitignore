@@ -1,3 +1,4 @@
 .factory/
 herdr/factory-dashboard/gpui-kit.d.ts
 herdr/factory-dashboard/jsconfig.json
+__pycache__/
