@@ -12,7 +12,7 @@ as `base` the first time).
 
 **Independence rules.** Reviewers get **paths** to artifacts and the diff range: never your
 reasoning, earlier findings, or what was fixed. Every round launches new agents (never `SendMessage`
-to a previous reviewer). The approver alone decides; you don't re-triage its verdict.
+to a previous reviewer; the one exception is the fix implementer, see §5). The approver alone decides; you don't re-triage its verdict.
 
 Emit `phase phase=review status=start` on the first round.
 
@@ -79,9 +79,15 @@ Update `state.md` (`review_round`, log).
 
 ## 5. Act on the verdict
 
-- **FIX** → launch a new `factory:implementer` in **fix mode** (description `review r<N>: fix`) with the paths to `verdict.md`
-  (fix brief only), `design.md`, the brain and `W`. It fixes, runs the checks, and commits
-  `fix(<slug>): review round N` (one commit per round). Then go to round N+1.
+- **FIX** → get the fix brief implemented. Run `status`: `last_implementer` is the most recent implementer.
+  - **Small brief** (a handful of local, mechanical items) and that implementer was the previous
+    round's fix implementer (or the last slice's): **continue it** with `SendMessage`, giving the path
+    to this round's `verdict.md` and "fix mode, round N". It already holds the brain, design and code
+    context, so this saves the start-up reading.
+  - Otherwise (a large or cross-cutting brief, or continuing fails): launch a new `factory:implementer`
+    in **fix mode** (description `review r<N>: fix`) with the paths to `verdict.md` (fix brief only),
+    `design.md`, the brain and `W`.
+  Either way it fixes, runs the checks, and commits `fix(<slug>): review round N`. Then go to round N+1.
 - **ESCALATE** → present the approver's questions to the human with `AskUserQuestion` (its
   recommendation first). Record the answers in `settled.md`. If an answer sends the feature back to
   design or spec, return that to the conductor. Otherwise continue with FIX for the agreed items.

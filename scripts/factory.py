@@ -14,6 +14,7 @@
                                        (and file review reports into review/round-N/)
   status <slug>                        ground truth for the conductor: running agents, who is waiting on
                                        the human, review round progress and the next action (any phase)
+  usage <slug>                         tokens and model per agent and for the conductor sessions
   transcript <jsonl> <out.md>          render a subagent transcript as markdown
   render-md <file.md> [--theme dark|light]  split markdown into text + rendered Mermaid PNGs (dashboard)
   herdr detect | install-mod | dashboard <slug> | open-worktree <slug>   (optional; no-ops outside Herdr)
@@ -367,7 +368,8 @@ def _hook(data):
             bind_session(brain, slug, sid, cwd)
         else:
             emit(brain / "features" / slug, "session", session_id=sid,
-                 terminal=os.environ.get("HC_TERMINAL_ID"), cwd=cwd, source=data.get("source"))
+                 terminal=os.environ.get("HC_TERMINAL_ID"), cwd=cwd, source=data.get("source"),
+                 transcript=data.get("transcript_path"))
         st = read_state(brain / "features" / slug)
         ctx = (f"This session is bound to software-factory feature '{slug}' "
                f"(\"{st.get('title', '')}\", phase: {st.get('phase', '?')}). Its artifacts are in "
@@ -392,6 +394,11 @@ def _hook(data):
                 f"user (a question, a gate), say so explicitly and stop again.")}))
         return
     ti = data.get("tool_input") or {}
+    if data.get("tool_name") == "SendMessage":
+        # Continuing an earlier agent (retry, small fix brief): it is running again until its next stop.
+        if ev == "PreToolUse" and ti.get("to"):
+            emit(fdir, "agent_resume", tool_use_id=data.get("tool_use_id"), agent_id=ti.get("to"))
+        return
     if ev == "PreToolUse":
         emit(fdir, "agent_launch", tool_use_id=data.get("tool_use_id"), role=ti.get("description"),
              agent_type=ti.get("subagent_type") or "general-purpose",
@@ -410,7 +417,11 @@ def _hook(data):
             aid = m.group(1) if m else None
         emit(fdir, "agent_link", tool_use_id=data.get("tool_use_id"), agent_id=aid, status=tr.get("status"))
     elif ev == "SubagentStart":
-        emit(fdir, "agent_start", agent_id=data.get("agent_id"), agent_type=data.get("agent_type"))
+        aid = data.get("agent_id")
+        tp = data.get("transcript_path")  # the session's; the subagent's sits next to it
+        emit(fdir, "agent_start", agent_id=aid, agent_type=data.get("agent_type"),
+             transcript=str(Path(tp[:-6]) / "subagents" / f"agent-{aid}.jsonl")
+             if tp and tp.endswith(".jsonl") and aid else None)
     elif ev == "SubagentStop":
         aid = data.get("agent_id") or "unknown"
         report = None
@@ -564,7 +575,7 @@ def build_agents(evs):
     still unlinked (a foreground agent, linked when its tool call returns) is paired with an
     unclaimed agent_start of the same type, oldest first."""
     ctx = {"phase": "spec", "round": 0, "after_verdict": False}
-    launches, links, starts, stops = [], {}, {}, {}
+    launches, links, starts, stops, woke = [], {}, {}, {}, {}
     for e in evs:
         t = e["type"]
         if t == "phase" and e.get("status") in ("start", "back"):
@@ -579,11 +590,28 @@ def build_agents(evs):
         elif t == "agent_link" and e.get("agent_id"):
             links[e.get("tool_use_id")] = e["agent_id"]
         elif t == "agent_start" and e.get("agent_id"):
-            starts.setdefault(e["agent_id"], {"ts": e["ts"], "type": e.get("agent_type"), "ctx": dict(ctx)})
+            starts.setdefault(e["agent_id"], {"ts": e["ts"], "type": e.get("agent_type"), "ctx": dict(ctx),
+                                              "transcript": e.get("transcript")})
+            woke[e["agent_id"]] = woke.get(e["agent_id"], []) + [e["ts"]]
+        elif t == "agent_resume" and e.get("agent_id"):
+            woke[e["agent_id"]] = woke.get(e["agent_id"], []) + [e["ts"]]
         elif t == "agent_stop" and e.get("agent_id"):
             stops[e["agent_id"]] = {**e, "ctx": dict(ctx)}
 
     claimed = {links[l["tool"]] for l in launches if l["tool"] in links}
+
+    def status(aid, stop):
+        # Done after its last stop, unless it was woken again (SendMessage) after that stop.
+        if not stop:
+            return "running"
+        return "running" if any(ts > stop["ts"] for ts in woke.get(aid, [])) else "done"
+
+    def resumes(aid):
+        return sum(1 for e in evs if e["type"] == "agent_resume" and e.get("agent_id") == aid)
+
+    def transcript(aid, stop):
+        return (stop or {}).get("transcript") or (starts.get(aid) or {}).get("transcript")
+
     out = []
     for l in launches:
         aid = links.get(l["tool"])
@@ -592,10 +620,13 @@ def build_agents(evs):
             if aid:
                 claimed.add(aid)
         stop = stops.get(aid) if aid else None
+        st = status(aid, stop) if aid else "running"
         out.append({"id": aid, "role": l["role"], "type": l["type"],
-                    "status": "done" if stop else "running", "started": l["started"],
-                    "ended": stop["ts"] if stop else None, "report": stop.get("report") if stop else None,
-                    "transcript": stop.get("transcript") if stop else None, "ctx": l["ctx"]})
+                    "status": st, "started": l["started"],
+                    "ended": stop["ts"] if stop and st == "done" else None,
+                    "report": stop.get("report") if stop else None,
+                    "transcript": transcript(aid, stop) if aid else None, "ctx": l["ctx"],
+                    "resumes": resumes(aid) if aid else 0})
     # Agents with no launch in this feature's log (e.g. started before the session was bound).
     for aid in [a for a in list(starts) + list(stops) if a not in claimed]:
         if aid in claimed:
@@ -603,12 +634,14 @@ def build_agents(evs):
         claimed.add(aid)
         st, stop = starts.get(aid), stops.get(aid)
         typ = (st or {}).get("type") or (stop or {}).get("agent_type")
+        stt = status(aid, stop)
         out.append({"id": aid, "role": typ or "helper", "type": typ or "helper",
-                    "status": "done" if stop else "running",
-                    "started": st["ts"] if st else None, "ended": stop["ts"] if stop else None,
+                    "status": stt,
+                    "started": st["ts"] if st else None,
+                    "ended": stop["ts"] if stop and stt == "done" else None,
                     "report": stop.get("report") if stop else None,
-                    "transcript": stop.get("transcript") if stop else None,
-                    "ctx": (st or stop)["ctx"]})
+                    "transcript": transcript(aid, stop),
+                    "ctx": (st or stop)["ctx"], "resumes": resumes(aid)})
     # Agents with no launch used to be appended at the end; order everything by when it ran.
     out.sort(key=lambda a: a["started"] or a["ended"] or "")
     return out
@@ -703,7 +736,8 @@ def build_graph(phases, agents, slices, rounds, evs, st):
         n = {"id": nid, "label": label, "kind": kind, "status": status, "sub": sub, "stage": c["lane_label"]}
         if agent:
             n.update(type=agent.get("type"), role=agent.get("role"), report=agent.get("report"),
-                     transcript=agent.get("transcript"), started=agent.get("started"), ended=agent.get("ended"))
+                     transcript=agent.get("transcript"), started=agent.get("started"), ended=agent.get("ended"),
+                     model=agent.get("model"), usage=agent.get("usage"))
         c["nodes"].append(n)
         return nid
 
@@ -859,6 +893,158 @@ def build_graph(phases, agents, slices, rounds, evs, st):
     return {"columns": [c for c in cols if c["nodes"]], "edges": edges}
 
 
+
+# ---------------------------------------------------------------- tokens and models
+
+TOKEN_KEYS = ("input", "cache_write", "cache_read", "output")
+
+
+def claude_home():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def model_label(m):
+    """claude-opus-5-5 → opus 5.5; claude-haiku-4-5-20251001 → haiku 4.5."""
+    if not m:
+        return None
+    m = re.sub(r"^claude-", "", m)
+    m = re.sub(r"-\d{8}$", "", m)
+    mm = re.match(r"([a-z]+)-(\d+)(?:-(\d+))?", m)
+    return f"{mm.group(1)} {mm.group(2)}{'.' + mm.group(3) if mm.group(3) else ''}" if mm else m
+
+
+def transcript_usage(path, since=None):
+    """Token totals and model of one transcript. A response split into several content blocks repeats
+    its usage on every line, so lines are counted once per message id. `since` skips what a session
+    did before it was bound to the feature."""
+    tot = dict.fromkeys(TOKEN_KEYS, 0)
+    seen, models = set(), {}
+    try:
+        with open(path) as f:
+            for raw in f:
+                if '"usage"' not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                m = d.get("message") or {}
+                u = m.get("usage")
+                if m.get("role") != "assistant" or not isinstance(u, dict):
+                    continue
+                if since and (d.get("timestamp") or "") < since:
+                    continue
+                key = m.get("id") or d.get("uuid")
+                if key in seen:
+                    continue
+                seen.add(key)
+                tot["input"] += u.get("input_tokens") or 0
+                tot["cache_write"] += u.get("cache_creation_input_tokens") or 0
+                tot["cache_read"] += u.get("cache_read_input_tokens") or 0
+                tot["output"] += u.get("output_tokens") or 0
+                if m.get("model") and not m["model"].startswith("<"):
+                    models[m["model"]] = models.get(m["model"], 0) + 1
+    except OSError:
+        return None
+    model = max(models, key=models.get) if models else None
+    return {**tot, "turns": len(seen), "model": model, "model_label": model_label(model),
+            "models": sorted(models)}
+
+
+def cached_usage(fdir, path, since=None):
+    """transcript_usage, cached in the feature dir by file size and mtime (the dashboard polls every 2s)."""
+    try:
+        stt = os.stat(path)
+    except OSError:
+        return None
+    cfile = Path(fdir) / ".usage-cache.json"
+    try:
+        cache = json.loads(cfile.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    key = f"{path}|{since or ''}"
+    sig = [stt.st_size, stt.st_mtime]
+    hit = cache.get(key)
+    if hit and hit.get("sig") == sig:
+        return hit["usage"]
+    u = transcript_usage(path, since)
+    if u is not None:
+        cache[key] = {"sig": sig, "usage": u}
+        try:
+            cfile.write_text(json.dumps(cache))
+        except OSError:
+            pass
+    return u
+
+
+def session_transcripts(evs):
+    """{session_id: (transcript path, first bound ts)} for the sessions bound to the feature."""
+    out = {}
+    for e in evs:
+        if e["type"] != "session" or not e.get("session_id"):
+            continue
+        sid = e["session_id"]
+        path, since = out.get(sid, (None, e["ts"]))
+        path = path or e.get("transcript")
+        if not path:
+            hits = list(claude_home().glob(f"projects/*/{sid}.jsonl"))
+            path = str(hits[0]) if hits else None
+        out[sid] = (path, since)
+    return out
+
+
+def add_usage(fdir, agents, evs):
+    """Attach tokens and model to every agent; return the totals (agents, conductor sessions, all)."""
+    sess = session_transcripts(evs)
+    for a in agents:
+        tr = a.get("transcript")
+        if not tr and a.get("id"):  # running and recorded before agent_start carried the path
+            for path, _ in sess.values():
+                cand = Path(path[:-6]) / "subagents" / f"agent-{a['id']}.jsonl" if path else None
+                if cand and cand.exists():
+                    tr = str(cand)
+                    break
+        a["usage"] = cached_usage(fdir, tr) if tr else None
+        a["model"] = (a["usage"] or {}).get("model_label")
+    def total(items):
+        t = dict.fromkeys(TOKEN_KEYS, 0)
+        for u in items:
+            for k in TOKEN_KEYS:
+                t[k] += (u or {}).get(k) or 0
+        return t
+    conductor = [cached_usage(fdir, path, since) for path, since in sess.values() if path]
+    ag = total(a["usage"] for a in agents)
+    co = total(conductor)
+    models = sorted({m for u in conductor if u for m in [u.get("model_label")] if m})
+    return {"agents": ag, "conductor": {**co, "sessions": len(conductor), "models": models},
+            "all": total([ag, co])}
+
+
+def tok(n):
+    n = n or 0
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+
+def cmd_usage(args):
+    fdir = feature_dir(args[0])
+    evs = read_events(fdir)
+    agents = build_agents(evs)
+    tot = add_usage(fdir, agents, evs)
+    row = "{:<34} {:<10} {:>7} {:>8} {:>8} {:>7} {:>6}"
+    print(row.format("agent", "model", "input", "c.write", "c.read", "output", "turns"))
+    for a in agents:
+        u = a["usage"] or {}
+        role = (a["role"] or a["type"] or "agent")[:31] + (f" +{a['resumes']}" if a.get("resumes") else "")
+        print(row.format(role, a["model"] or "?", tok(u.get("input")), tok(u.get("cache_write")),
+                         tok(u.get("cache_read")), tok(u.get("output")), u.get("turns", "")))
+    for name in ("agents", "conductor", "all"):
+        u = tot[name]
+        label = f"TOTAL {name}" + (f" ({tot['conductor']['sessions']} sessions)" if name == "conductor" else "")
+        print(row.format(label, "", tok(u["input"]), tok(u["cache_write"]), tok(u["cache_read"]),
+                         tok(u["output"]), ""))
+    print("(+N: times the agent was continued with SendMessage)")
+
+
 def cmd_snapshot(args):
     fdir = feature_dir(args[0])
     st = read_state(fdir)
@@ -895,6 +1081,7 @@ def cmd_snapshot(args):
 
     rounds = parse_rounds(fdir)
     agents = build_agents(evs)
+    usage = add_usage(fdir, agents, evs)
     session = next((e for e in reversed(evs) if e["type"] == "session"), None)
 
     running = [a for a in agents if a["status"] == "running"]
@@ -928,7 +1115,7 @@ def cmd_snapshot(args):
         "max_rounds": int(st.get("max_rounds") or 10), "agents": agents, "running": len(running),
         "durations": phase_times(evs, agents, phase, now()),
         "graph": build_graph(phases, agents, slices, rounds, evs, st),
-        "session": session, "next": nxt, "artifacts": artifacts, "events": evs,
+        "session": session, "next": nxt, "artifacts": artifacts, "events": evs, "usage": usage,
     }))
 
 
@@ -1216,6 +1403,12 @@ def compute_status(fdir):
     running = [a for a in agents if a["status"] == "running"]
     phase = st.get("phase")
     out = {"phase": phase, "running": [a["role"] for a in running], "human": human_wait(evs)}
+    # The agent to continue with SendMessage (a retry, a small fix brief) instead of launching a new one.
+    impl = [a for a in agents if a.get("id") and (a.get("type") or "").endswith("implementer")]
+    if impl:
+        last = impl[-1]
+        out["last_implementer"] = {"id": last["id"], "role": last["role"], "status": last["status"],
+                                   "resumes": last.get("resumes", 0)}
     if out["human"]:
         out["next"] = f"waiting on the human ({out['human']}): ask with AskUserQuestion if not asked yet"
         return out
@@ -1240,7 +1433,9 @@ def compute_status(fdir):
             m = re.search(r"verdict:\s*(DONE|FIX|ESCALATE)", vt)
             d = m.group(1) if m else "?"
             nxt = {"DONE": "verdict DONE: write review/summary.md, set phase learn and invoke factory:learn now",
-                   "FIX": f"verdict FIX: launch the fix implementer (`review r{n}: fix`) now, unless it ran",
+                   "FIX": (f"verdict FIX: send the fix brief to the implementer now: continue the previous "
+                           f"round's fix implementer (last_implementer) with SendMessage if the brief is small, "
+                           f"else launch a new one (`review r{n}: fix`); skip if it already ran"),
                    "ESCALATE": "verdict ESCALATE: ask the human the approver's questions now"}.get(d, "read verdict.md")
         elif ap_running:
             nxt = f"wait: the round-{n} approver is running"
@@ -1288,7 +1483,7 @@ def main():
           "sync": cmd_sync, "event": cmd_event, "session": cmd_session,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
           "transcript": cmd_transcript, "render-md": cmd_render_md, "herdr": cmd_herdr,
-          "status": cmd_status, "collect": cmd_collect}.get(cmd)
+          "status": cmd_status, "collect": cmd_collect, "usage": cmd_usage}.get(cmd)
     if not fn:
         sys.exit(__doc__)
     fn(args)

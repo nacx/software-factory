@@ -99,6 +99,9 @@ The worktree handoff detects this and passes `--plugin-dir` to the worktree sess
 
 Inject extra review skills for a round: `/factory:review <slug> +code-review:medium`.
 
+See where the tokens went, per agent and model: `python3 <plugin>/scripts/factory.py usage <slug>` (the
+dashboard's Agents view shows the same).
+
 ## Worktrees
 
 Each feature gets its own git worktree, branched from `origin/<default>`, as soon as its slug is agreed,

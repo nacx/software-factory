@@ -162,6 +162,16 @@ learnings"); and went quiet while slice hand-backs piled up. The rules:
   so they are never left without news.
 
 
+## Continuing an agent instead of launching a new one
+
+A new agent re-reads the brain, design and plan before doing anything. To retry a failed slice or to
+apply a small fix brief, continue the implementer that already holds that context with `SendMessage`
+(`status` → `last_implementer` gives its id; the hooks record the continuation, and the dashboard shows
+it as running again). Reviewers and the approver are **never** continued: they need fresh context.
+
+`python3 $F usage <slug>` prints input/cache/output tokens and the model per agent and for the
+conductor sessions (read from the transcripts); the dashboard's Agents view shows the same.
+
 ## Settled decisions (`FEATURE/settled.md`)
 
 Every time the human answers a question or approves a gate with a change, append the decision

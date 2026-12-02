@@ -21,13 +21,17 @@ Give every agent a `description` like `slice 2: write manifests` or `acceptance 
    `design.md`. If it reports an AC that can't be tested as written, that's a **spec problem**: go back
    to the spec gate with the user.
 3. **Extraction slices (E1…), then slices 1…n**, in plan order: launch a **new** `factory:implementer`
-   per slice. Pass the paths only. Continuity between slices comes from `implementation-notes.md`, not
+   per slice (a fresh context per slice is cheaper than one agent carrying every earlier slice's
+   context on every turn). Pass the paths only. Continuity between slices comes from `implementation-notes.md`, not
    from your conversation.
 
 After each agent finishes (run `python3 $F status <slug>` first; never report an agent as running
 without it — see protocol → "Agent state is read, never remembered"):
 - Verify its claims cheaply: `git -C W log -1 --stat`, and re-run the slice's "done when" commands. If they
-  aren't green, relaunch the implementer once with the failure output; if it's still red, escalate to the user.
+  aren't green, **continue the same implementer** with `SendMessage` (its id is `last_implementer` in
+  `status`) and the failure output: it already has the slice's context, so this costs far fewer tokens
+  than a new agent. Only launch a new implementer if continuing fails (the agent can no longer be
+  reached). If it's still red after one retry, escalate to the user.
 - Update `plan.md` → expected-failing tracker, and `state.md` (`slice`, log).
 - Emit `slice id=<id> status=done sha=<sha>` (and `status=start` before launching it; `failed` /
   `deviation note="..."` when that happens).

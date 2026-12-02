@@ -62,6 +62,14 @@ function secs(n) {
   const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60);
   return h < 24 ? `${h}h${String(m).padStart(2, "0")}m` : `${Math.floor(h / 24)}d${h % 24}h`;
 }
+// Token counts: 1.2M, 85k, 512.
+function tok(n) {
+  n = n || 0;
+  return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`;
+}
+const tokIn = (u) => (u ? (u.input || 0) + (u.cache_write || 0) + (u.cache_read || 0) : 0);
+const tokTip = (u) => (u ? `input ${tok(u.input)} · cache write ${tok(u.cache_write)} · cache read ${tok(u.cache_read)} · output ${tok(u.output)}${u.turns ? ` · ${u.turns} turns` : ""}` : "no transcript yet");
+
 function hhmm(iso) {
   // Formatted by hand: the script engine ignores toLocale*String options.
   const d = new Date(iso);
@@ -303,6 +311,9 @@ export default class FactoryDashboard extends View {
         .child(div().w(14).frames(SPIN, 90).text_color(c.active))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(a.role || a.type))
         .child(this.pill((a.type ?? "").replace(/^factory:/, ""), t.muted))
+        .when(Boolean(a.model), (el) => el.child(this.pill(a.model, t.muted)))
+        .when(Boolean(a.usage), (el) => el.child(div().id(`run-tok-${i}`).text_size(11).font_family("monospace").text_color(t.dim)
+          .tooltip(tokTip(a.usage)).child(`${tok(tokIn(a.usage))} / ${tok(a.usage.output)}`)))
         .child(div().w(56).text_right().text_size(11).text_color(t.dim).child(ago(a.started)))))
       .when(!running.length && !waiting, (el) => el.child(div().text_size(12).text_color(t.muted).child("Nothing running right now.")))
       .child(h_flex().gap(8).pt(2).items_start()
@@ -424,14 +435,14 @@ export default class FactoryDashboard extends View {
       .border(sel ? 2 : 1).border_color(sel ? t.accent : col)
       .when(dim, (el) => el.opacity(0.3))
       .cursor_pointer().hover((s) => s.bg(alpha(col, "38")))
-      .tooltip([n.role || n.label, n.stage, typ, time && `took ${time}`].filter(Boolean).join("\n"))
+      .tooltip([n.role || n.label, n.stage, typ, n.model, time && `took ${time}`, n.usage && `tokens in / out ${tok(tokIn(n.usage))} / ${tok(n.usage.output)}`].filter(Boolean).join("\n"))
       .on_click((_e, cx) => { cx.stop_propagation(); this.clickNode(n, cx); })
       .child(h_flex().gap(6).items_center()
         .child(n.status === "running" ? div().w(12).frames(SPIN, 90).text_color(col)
           : div().w(12).text_size(11).text_color(col).child(n.status === "pending" ? "○" : gate ? (n.status === "waiting" ? "!" : "✓") : "✓"))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(n.status === "pending" ? t.muted : t.foreground).child(n.label)))
       .when(h >= 40, (el) => el.child(div().pl(18).truncate().text_size(10.5).text_color(tone)
-        .child(n.sub ?? (gate ? "" : [typ, time].filter(Boolean).join(" · ")))));
+        .child(n.sub ?? (gate ? "" : [typ, n.model, time].filter(Boolean).join(" · ")))));
   }
 
   // Draws edges between positioned nodes. pos[id] = {x, y, w, h, col}.
@@ -686,11 +697,23 @@ export default class FactoryDashboard extends View {
 
   agentList(t, c) {
     const list = [...this.snap.agents].reverse();
+    const u = this.snap.usage;
+    const tokens = (id, usage) => div().id(id).w(110).text_right().text_size(11).font_family("monospace").text_color(t.dim)
+      .tooltip(tokTip(usage)).child(usage ? `${tok(tokIn(usage))} / ${tok(usage.output)}` : "–");
+    const model = (m) => div().w(70).truncate().text_size(11).text_color(t.muted).child(m ?? "–");
     return this.card(t, "agents")
-      .child(this.title(t, "Agents", `${list.length} launched`))
+      .child(this.title(t, "Agents", `${list.length} launched${u ? ` · tokens in / out: agents ${tok(tokIn(u.agents))} / ${tok(u.agents.output)} · all ${tok(tokIn(u.all))} / ${tok(u.all.output)}` : ""}`))
+      .when(Boolean(u?.conductor?.sessions), (el) => el.child(h_flex().id("ag-conductor").gap(10).items_center().px(6).py(4).rounded(6)
+        .child(div().w(14).text_color(t.dim).child("◆"))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(`conductor (${u.conductor.sessions} session${u.conductor.sessions > 1 ? "s" : ""}: spec, design, plan, orchestration)`))
+        .child(model((u.conductor.models ?? []).join(", ")))
+        .child(tokens("tok-conductor", u.conductor))
+        .child(div().w(150 + 84 + 60 + 120 + 30))))
       .children(list.map((a, i) => h_flex().id(`ag-${i}`).gap(10).items_center().px(6).py(4).rounded(6).hover((x) => x.bg(t.hover))
         .child(a.status === "running" ? div().w(14).frames(SPIN, 90).text_color(c.active) : div().w(14).text_color(c.done).child("✓"))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(a.role || a.type || "agent"))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(`${a.role || a.type || "agent"}${a.resumes ? ` (continued ×${a.resumes})` : ""}`))
+        .child(model(a.model))
+        .child(tokens(`tok-${i}`, a.usage))
         .child(div().w(150).truncate().text_size(11).text_color(t.dim).child(`${(a.type ?? "").replace(/^factory:/, "")} · ${a.ctx?.phase ?? ""}${a.ctx?.round ? " r" + a.ctx.round : ""}`))
         .child(div().w(84).text_right().text_size(11).font_family("monospace").text_color(t.dim).child(a.started || a.ended ? hhmm(a.started || a.ended) : ""))
         .child(div().w(60).text_right().text_size(11).text_color(t.dim).child(a.status === "running" ? ago(a.started) : dur(a.started, a.ended)))
