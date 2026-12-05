@@ -130,7 +130,10 @@ The final step is to **ask** whether to open a PR. Never open one without asking
 *Open PR*, *Open as draft*, *Show the description first*, *Not now*.
 
 - To open one, write the description from `${CLAUDE_PLUGIN_ROOT}/reference/pr-template.md` to
-  `FEATURE/pr.md`, following its source table. Then `git -C W push -u origin <branch>` and
+  `FEATURE/pr.md`. `pr.md` holds **only** the filled template: the source table and the instructions
+  around it stay out. Before publishing, check that `pr.md` contains nothing from the source table or the
+  instructions, and no `factory`, `.factory`, `spec.md`, `design.md`, `settled.md`, `verdict.md` or slug. Fix
+  anything you find, then check again. Then `git -C W push -u origin <branch>` and
   `gh pr create --base <default> --head <branch> --title "<feature title>" --body-file FEATURE/pr.md`
   (add `--draft` for a draft). Record the PR URL in `state.md` (`pr:`) and the log, and show it.
 - *Show the description first*: write `FEATURE/pr.md`, show it, apply the user's edits, then ask again.

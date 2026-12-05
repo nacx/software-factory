@@ -3,6 +3,16 @@
 Used by `factory:feature` (§8) when the user chooses to open a PR. Keep it short: reviewers skip
 long descriptions. One line per table row, no prose beyond what each section asks for.
 
+**The PR body is only the content of the fenced template below.** Everything else in this file is
+instructions for you, and never goes into the PR. That includes this paragraph and the
+"Where each section comes from" table.
+
+**The PR must not reveal that the factory was used.** Don't mention the factory, its phases,
+skills or agents (`factory:*`), slugs, the brain, or the feature's files (`spec.md`, `design.md`,
+`settled.md`, `verdict.md`, `FEATURE/…`). Name reviewers by plain type (Architecture, Security…), an
+injected skill by its plain name (e.g. "Code review"), and findings without the factory's IDs, except in the
+Deferred table, where the IDs are only labels. The only footer is the Claude Code attribution line.
+
 ## Template
 
 ````markdown
