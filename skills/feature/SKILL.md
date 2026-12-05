@@ -1,7 +1,7 @@
 ---
 name: feature
 description: Start or resume a feature in the software factory. Creates the feature's git worktree as soon as the slug is agreed and runs the whole lifecycle (spec → design → plan → build → review → learn) in a session there, with human gates and a live Herdr dashboard when running in Herdr, so several features can progress in parallel. Use when the user wants to build a feature with the factory, passes a GitHub issue, an RFC/doc path or a free-text feature idea, or wants to resume/check status of a factory feature.
-argument-hint: "<idea | #issue | issue-url | path/to/doc.md | slug to resume | status>"
+argument-hint: "<idea | #issue | issue-url | path/to/doc.md | slug to resume | <slug> pr | status>"
 ---
 
 # Feature conductor
@@ -22,6 +22,7 @@ than ~50 commits behind `origin/<default>`, suggest `/factory:onboard refresh` (
 - `status`, or empty in the main checkout → list `BRAIN/features/*/state.md` (slug, title, phase, gates,
   worktree, updated): several can be in flight at once. Ask which one to resume, or start a new one.
 - Matches an existing slug → **resume**.
+- `<slug> pr` → run only the PR step of §8 for that feature (it must be in `phase: done`).
 - `#123`, or a GitHub issue URL → source is the issue.
 - An existing file path → source is the doc/RFC.
 - Anything else → free-text idea.
@@ -122,5 +123,15 @@ Then set `phase: build` and continue with the build skill in this same session.
 
 ## 8. Finish
 
-When learn is complete, set `phase: done`, emit `phase phase=learn status=done`, summarize what was built
-(branch, commits, review rounds, learnings promoted), and remind the user that opening the PR is up to them.
+When learn is complete, set `phase: done`, emit `phase phase=learn status=done`, and summarize what was built
+(branch, commits, review rounds, learnings promoted).
+
+The final step is to **ask** whether to open a PR. Never open one without asking. Use `AskUserQuestion` with these options:
+*Open PR*, *Open as draft*, *Show the description first*, *Not now*.
+
+- To open one, write the description from `${CLAUDE_PLUGIN_ROOT}/reference/pr-template.md` to
+  `FEATURE/pr.md`, following its source table. Then `git -C W push -u origin <branch>` and
+  `gh pr create --base <default> --head <branch> --title "<feature title>" --body-file FEATURE/pr.md`
+  (add `--draft` for a draft). Record the PR URL in `state.md` (`pr:`) and the log, and show it.
+- *Show the description first*: write `FEATURE/pr.md`, show it, apply the user's edits, then ask again.
+- *Not now*: tell the user they can run `/factory:feature <slug> pr` later. That command runs only this step.

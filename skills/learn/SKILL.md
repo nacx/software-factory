@@ -52,4 +52,4 @@ merge with existing entries, and remove anything the new lesson supersedes. Mark
 
 Set `phase: done` and emit `phase phase=learn status=done` (this turns the dashboard's "promote
 learnings" step green; `python3 $F status <slug>` must then say the feature is done), then report what was promoted and where, plus the branch, the commits and the review
-summary. Remind the user that opening the PR is up to them; the worktree can be removed once the branch is merged with `git worktree remove <worktree>` (and `git branch -d <branch>`). Other features may be promoting learnings at the same time: re-read each brain file right before editing it and make targeted edits.
+summary. The conductor then asks whether to open a PR (feature §8). The worktree can be removed once the branch is merged with `git worktree remove <worktree>` (and `git branch -d <branch>`). Other features may be promoting learnings at the same time: re-read each brain file right before editing it and make targeted edits.

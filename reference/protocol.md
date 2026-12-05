@@ -71,6 +71,7 @@ worktree: <absolute path; set when the feature is created>
 slice: <current slice id or empty>
 review_round: 0
 max_rounds: 10
+pr: <PR URL once opened, else empty>
 created: <YYYY-MM-DD>
 updated: <YYYY-MM-DD>
 ---

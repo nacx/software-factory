@@ -1,0 +1,60 @@
+# Pull request description
+
+Used by `factory:feature` (§8) when the user chooses to open a PR. Keep it short: reviewers skip
+long descriptions. One line per table row, no prose beyond what each section asks for.
+
+## Template
+
+````markdown
+## Summary
+
+<2–4 sentences: the problem and why it matters now>
+
+**How:**
+- <2–4 bullets: main components touched, the key design decision, anything reused or extracted>
+
+<`Closes #<issue>` when the feature came from a GitHub issue>
+
+## Review
+
+<N> review round(s); <F> findings raised, <X> fixed, <D> deferred, <R> rejected.
+
+| Reviewer | Model | Rounds | What it checked | Findings (fixed / deferred / rejected) |
+|---|---|---|---|---|
+| <type> | <model> | <rounds it ran in> | <one line: what it checked in this diff> | <x / d / r> |
+
+### Approver verdict: **<DONE | ESCALATE → resolved>** (round <N>, <model>)
+
+> <the approver's 2–3 line rationale>
+
+<details><summary>Deferred items (<D>)</summary>
+
+| ID | Severity | Title | Reason |
+|---|---|---|---|
+| <id> | <severity> | <title> | <reason> |
+
+</details>
+
+## Acceptance tests
+
+| AC | Test | What it checks |
+|---|---|---|
+| [AC-<n>](<link>) | `<test name>` | <one line, in plain terms> |
+
+<optional line: edge-case tests, or any AC without an automated test and why>
+
+---
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+````
+
+## Where each section comes from
+
+| Section | Source |
+|---------|--------|
+| Summary | `spec.md` (problem, goal, issue link) and `design.md` (approach, reuse/extraction) |
+| Review counts and table | `review/summary.md` and each `review/round-N/<reviewer>.md`. **Model**: `python3 $F usage <slug>` (the model each reviewer actually ran on), falling back to the agent's `model:` frontmatter. **What it checked**: condense the reviewer's `## Scope checked` to one line about *this* diff, never the agent's generic description. Injected skills (`SK-<skill>`) get a row too. |
+| Approver verdict | the last `review/round-N/verdict.md`: verdict, round, rationale, and its Deferred table. Omit the `<details>` block when nothing was deferred. If the review ended on ESCALATE, write `ESCALATE → resolved` and add one line on what the human decided (from `settled.md`). |
+| Acceptance tests | the tests committed by `test(<slug>): acceptance tests …` (find the commit with `git -C W log --grep`). One row per AC in `spec.md`, in AC order. Find each test's line with `grep -n` in the head commit. Link to `https://github.com/<owner>/<repo>/blob/<head-sha>/<path>#L<line>`, pinned to the head SHA so the link survives later edits. "What it checks" is the AC's Then clause in plain words. |
+
+Every number and verdict must come from those files. If a source is missing, say so in that
+section instead of making something up.
