@@ -10,8 +10,7 @@ instructions for you, and never goes into the PR. That includes this paragraph a
 **The PR must not reveal that the factory was used.** Don't mention the factory, its phases,
 skills or agents (`factory:*`), slugs, the brain, or the feature's files (`spec.md`, `design.md`,
 `settled.md`, `verdict.md`, `FEATURE/…`). Name reviewers by plain type (Architecture, Security…), an
-injected skill by its plain name (e.g. "Code review"), and findings without the factory's IDs, except in the
-Deferred table, where the IDs are only labels. The only footer is the Claude Code attribution line.
+injected skill by its plain name (e.g. "Code review"), and findings without the factory's IDs. The only footer is the Claude Code attribution line.
 
 ## Title
 
@@ -52,17 +51,17 @@ types or scopes, follow those. Example: `feat(delivery): rate-limit webhook deli
 
 <details><summary>Deferred items (<D>)</summary>
 
-| ID | Severity | Title | Reason |
-|---|---|---|---|
-| <id> | <severity> | <title> | <reason> |
+| Severity | Title | Reason |
+|---|---|---|
+| <severity> | <title> | <reason> |
 
 </details>
 
 ## Acceptance tests
 
-| AC | Test | What it checks |
-|---|---|---|
-| [AC-<n>](<link>) | `<test name>` | <one line, in plain terms> |
+| AC | What it checks |
+|---|---|
+| [AC-<n>](<link to the test>) | <one line, in plain terms> |
 
 <optional line: edge-case tests, or any AC without an automated test and why>
 
