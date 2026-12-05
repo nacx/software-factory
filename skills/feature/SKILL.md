@@ -134,7 +134,7 @@ The final step is to **ask** whether to open a PR. Never open one without asking
   around it stay out. Before publishing, check that `pr.md` contains nothing from the source table or the
   instructions, and no `factory`, `.factory`, `spec.md`, `design.md`, `settled.md`, `verdict.md` or slug. Fix
   anything you find, then check again. Then `git -C W push -u origin <branch>` and
-  `gh pr create --base <default> --head <branch> --title "<feature title>" --body-file FEATURE/pr.md`
+  `gh pr create --base <default> --head <branch> --title "<semantic title>" --body-file FEATURE/pr.md`
   (add `--draft` for a draft). Record the PR URL in `state.md` (`pr:`) and the log, and show it.
 - *Show the description first*: write `FEATURE/pr.md`, show it, apply the user's edits, then ask again.
 - *Not now*: tell the user they can run `/factory:feature <slug> pr` later. That command runs only this step.

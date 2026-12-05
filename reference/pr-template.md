@@ -13,6 +13,19 @@ skills or agents (`factory:*`), slugs, the brain, or the feature's files (`spec.
 injected skill by its plain name (e.g. "Code review"), and findings without the factory's IDs, except in the
 Deferred table, where the IDs are only labels. The only footer is the Claude Code attribution line.
 
+## Title
+
+Use a semantic commit message (Conventional Commits): `<type>(<scope>): <summary>`.
+- `type`: `feat` for a new capability, `fix` for a bug, or `refactor`, `perf`, `docs`, `test`, `build`, `ci`,
+  `chore` when one of those describes the change better. Add `!` after the type or scope when the
+  change breaks compatibility (e.g. `feat(api)!: …`).
+- `scope`: the main area of the code that changes (a package, module or component), not the
+  feature's slug. Leave it out if the change is spread across the code.
+- `summary`: imperative, lowercase, no trailing period, ≤ 72 characters in total.
+
+If the project's merged PR titles (`gh pr list --state merged --limit 20`) or its conventions set different
+types or scopes, follow those. Example: `feat(delivery): rate-limit webhook deliveries per endpoint`.
+
 ## Template
 
 ````markdown
