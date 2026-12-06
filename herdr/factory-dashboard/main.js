@@ -70,6 +70,23 @@ function tok(n) {
 const tokIn = (u) => (u ? (u.input || 0) + (u.cache_write || 0) + (u.cache_read || 0) : 0);
 const tokTip = (u) => (u ? `input ${tok(u.input)} · cache write ${tok(u.cache_write)} · cache read ${tok(u.cache_read)} · output ${tok(u.output)}${u.turns ? ` · ${u.turns} turns` : ""}` : "no transcript yet");
 
+// Money: $25.14, $0.06, <$0.01.
+function usd(n) {
+  n = n || 0;
+  if (n > 0 && n < 0.01) return "<$0.01";
+  return n >= 100 ? `$${Math.round(n)}` : `$${n.toFixed(2)}`;
+}
+const pct = (x) => (x == null ? "–" : `${Math.round(x * 100)}%`);
+
+// Chart colours: the validated reference palette (light and dark steps of the same hues). Models
+// keep their colour on every chart (opus, sonnet, haiku, fable); token kinds use the next four slots.
+const PAL = {
+  light: ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"],
+  dark: ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"],
+};
+const KINDS = [["input", "Input (uncached)"], ["cache_write", "Cache write"], ["cache_read", "Cache read"], ["output", "Output"]];
+const PHASE_NAME = { ...PHASE_LABEL, done: "After done" };
+
 function hhmm(iso) {
   // Formatted by hand: the script engine ignores toLocale*String options.
   const d = new Date(iso);
@@ -84,7 +101,7 @@ export default class FactoryDashboard extends View {
     this.error = null;
     this.sel = null;          // { title, path, text }
     this.open = new Set();    // expanded review rounds
-    this.tab = props()?.view ?? "run"; // run | graph | agents | timeline
+    this.tab = props()?.view ?? "run"; // run | graph | agents | timeline | cost
     this.focus = null;        // selected graph node id
     this.gview = props()?.graph ?? "flow"; // flow | lanes | loop
     this.gscroll = ScrollHandle.new();
@@ -93,13 +110,33 @@ export default class FactoryDashboard extends View {
     this.tlAll = true;        // timeline: every event, or milestones only
     this.srcMode = Boolean(props()?.src); // document viewer: rendered (false) or Markdown source (true)
     if (props()?.doc) this.sel = { title: props().title ?? base(props().doc), path: props().doc, text: null };
+    this.costMode = props()?.cost_mode ?? "usd"; // cost tab: "usd" or "tokens"
+    this.lim = null;          // account-wide plan-limit report (factory.py limits)
     this.load(cx);
     if (checking()) return;
     cx.timer.every(2000, (cx) => this.load(cx));
+    if (this.tab === "cost") this.loadLimits(cx);
+    cx.timer.every(30000, (cx) => { if (this.tab === "cost") this.loadLimits(cx); });
     if (props()?.tour) this.startTour(cx);
   }
 
   feature() { return props()?.feature ?? ""; }
+
+  // Account-wide usage scans every local transcript (cached per file), so it is polled slowly and
+  // only while the Cost tab is open.
+  loadLimits(cx) {
+    if (this.limBusy) return;
+    this.limBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("python3", [`${this.plugin()}/scripts/factory.py`, "limits", this.feature()], { timeout: 120000 });
+        if (r.code === 0) { this.lim = JSON.parse(r.stdout); this.limErr = null; }
+        else this.limErr = (r.stderr || r.stdout || "limits failed").trim();
+      } catch (e) { this.limErr = String(e); }
+      this.limBusy = false;
+      cx.notify();
+    });
+  }
   plugin() { return props()?.plugin ?? ""; }
 
   load(cx) {
@@ -771,6 +808,336 @@ export default class FactoryDashboard extends View {
       .children(rows);
   }
 
+  // ---------------------------------------------------------------- cost
+  // A Grafana-style board: headline tiles, cumulative spend over time, then the same money cut by
+  // phase, model, token kind, agent type and agent. Costs are API list prices from factory.py.
+
+  pal(t) {
+    const p = PAL[isDark(t) ? "dark" : "light"];
+    const model = (m) => (/opus/.test(m) ? p[0] : /sonnet/.test(m) ? p[1] : /haiku/.test(m) ? p[2] : /fable|mythos/.test(m) ? p[7] : t.dim);
+    return { model, kind: { input: p[3], cache_write: p[4], cache_read: p[5], output: p[6] } };
+  }
+
+  costView(t, c) {
+    const k = this.snap.cost;
+    const P = this.pal(t);
+    const head = [this.costModeBar(t), this.limitsCard(t, P)].filter(Boolean);
+    if (!k || !k.turns) return [...head, this.card(t, "cost").child(div().text_size(12).text_color(t.muted).child("No token usage recorded for this feature yet."))];
+    return [...head, this.costTiles(t, k), this.costOverTime(t, k), this.costSplit(t, k, P), this.costKinds(t, k, P),
+      this.costTypes(t, k, P), this.costAgents(t, k, P)];
+  }
+
+  // The metric every chart below follows: dollars (API list prices) or tokens.
+  tk() { return this.costMode === "tokens"; }
+  mv(r) { return this.tk() ? r.total_tokens : r.cost; }
+  mf(n) { return this.tk() ? tok(n) : usd(n); }
+
+  costModeBar(t) {
+    const seg = (id, label) => div().id(`cmode-${id}`).px(10).h(24).rounded(5).flex().items_center().cursor_pointer()
+      .bg(this.costMode === id ? t.hover : t.chrome).text_size(12).text_color(this.costMode === id ? t.foreground : t.muted)
+      .on_click((_e, cx) => { this.costMode = id; this.costHover = null; cx.notify(); }).child(label);
+    return h_flex().id("cost-mode").gap(10).items_center()
+      .child(h_flex().p(2).gap(2).rounded(7).border(1).border_color(t.border).child(seg("usd", "$ Cost")).child(seg("tokens", "Tokens")))
+      .child(div().text_size(11).text_color(t.dim).child(this.tk()
+        ? "Token view: what fills plan limits. Every chart below counts tokens."
+        : "Cost view: API list prices. On a subscription, read it as API-equivalent value."));
+  }
+
+  tile(t, id, label, value, sub, extra) {
+    return v_flex().id(id).flex_1().min_w(150).rounded(10).bg(t.chrome).border(1).border_color(t.border).p(12).gap(4)
+      .child(div().text_size(11).font_semibold().text_color(t.dim).child(label.toUpperCase()))
+      .child(div().text_size(26).font_semibold().text_color(t.foreground).child(value))
+      .child(div().text_size(11).text_color(t.muted).child(sub))
+      .when(Boolean(extra), (el) => el.child(extra));
+  }
+
+  gauge(t, frac, col) {
+    return div().h(6).w_full().rounded(3).bg(alpha(t.border, "88"))
+      .child(div().h(6).rounded(3).bg(col ?? t.foreground).w(`${Math.max(1, Math.min(100, Math.round(frac * 100)))}%`));
+  }
+
+  costTiles(t, k) {
+    const tk = k.tokens, total = this.mv(k), top = [...k.by_phase].sort((a, b) => this.mv(b) - this.mv(a))[0];
+    const cond = k.agents.find((a) => a.type === "conductor");
+    const peak = [...k.agents].sort((a, b) => (b.peak_ctx || 0) - (a.peak_ctx || 0))[0];
+    const first = this.tk()
+      ? this.tile(t, "ct-tok", "Total tokens", tok(k.total_tokens), `in ${tok(tk.input)} · write ${tok(tk.cache_write)} · read ${tok(tk.cache_read)} · out ${tok(tk.output)}`)
+      : this.tile(t, "ct-cost", "Total cost", usd(k.cost), `API list prices (${k.prices_as_of})${k.unpriced.length ? ` · no price for ${k.unpriced.join(", ")}` : ""}`);
+    const second = this.tk()
+      ? this.tile(t, "ct-unc", "Uncached tokens", tok(tk.input + tk.cache_write + tk.output), `input + cache write + output · ${pct((tk.input + tk.cache_write + tk.output) / (k.total_tokens || 1))} of all`)
+      : this.tile(t, "ct-tok", "Tokens", tok(k.total_tokens), `in ${tok(tk.input)} · write ${tok(tk.cache_write)} · read ${tok(tk.cache_read)} · out ${tok(tk.output)}`);
+    return h_flex().id("cost-tiles").gap(12).flex_wrap()
+      .child(first).child(second)
+      .child(this.tile(t, "ct-hit", "Cached", pct(k.cache_hit), "of prompt tokens were read from the cache"))
+      .child(this.tile(t, "ct-phase", this.tk() ? "Heaviest phase" : "Costliest phase", top ? PHASE_NAME[top.phase] ?? top.phase : "–", top ? `${this.mf(this.mv(top))} · ${pct(this.mv(top) / total)} of the total` : ""))
+      .child(this.tile(t, "ct-ctx", "Peak context", peak?.peak_ctx ? tok(peak.peak_ctx) : "–",
+        peak?.window ? `${pct(peak.peak_ctx / peak.window)} of ${tok(peak.window)} · ${peak.label}${cond && cond !== peak ? ` · conductor ${tok(cond.peak_ctx)}` : ""}` : "",
+        peak?.window ? this.gauge(t, peak.peak_ctx / peak.window) : null));
+  }
+
+  // ---- Plan limits: account-wide, current 5-hour and weekly windows.
+  limitsCard(t, P) {
+    // Shown only with the status line recorder set up (see README); without it, or on any error,
+    // the row is simply left out.
+    const L = this.lim;
+    if (!L?.configured || !L.windows) return null;
+    const card = v_flex().id("limits").gap(8);
+    const w5 = L.windows.five_hour, wk = L.windows.seven_day;
+    const metric = this.tk() ? (wk.calibration?.best_tokens ?? w5.calibration?.best_tokens ?? "tokens") : "cost";
+    const noData = !L.samples;
+    return card
+      .child(this.title(t, "Plan limits", `account-wide: every local Claude Code session counts · measured in ${L.metrics[metric]}`))
+      .when(noData, (el) => el.child(div().px(10).py(6).rounded(6).bg(alpha(t.accent, "14")).text_size(11.5).text_color(t.foreground)
+        .child("Waiting for the first plan-usage reading from the status line (it reports after the next response in any session). Until then the windows are rolling, with no limit lines.")))
+      // One row, two panels: the 5-hour session and the week side by side.
+      .child(h_flex().id("limits-row").w_full().gap(12).items_start()
+        .on_size_change((sz, cx) => { if (Math.abs((this.limW ?? 0) - sz.width) > 2) { this.limW = sz.width; cx.notify(); } })
+        .child(this.card(t, "lw-five_hour-card").flex_1().min_w(0).child(this.limitWin(t, P, L, w5, "five_hour", "5-hour session", metric)))
+        .child(this.card(t, "lw-seven_day-card").flex_1().min_w(0).child(this.limitWin(t, P, L, wk, "seven_day", "Week", metric))))
+      .child(div().text_size(10.5).text_color(t.dim).child(
+        `Limits are estimates: Anthropic publishes no token figures, only multiples of Pro (Max 5×; Ultra 10× weekly, no 5-hour limit). ` +
+        `"You" = usage in the window ÷ the percentage Claude Code reported (${L.samples} readings). Plan lines assume your seat ≈ ${L.seat_as} ` +
+        `(set "seat_as" in ~/.software-factory/limits.json). Usage on claude.ai or other machines isn't in the local transcripts.`));
+  }
+
+  limitWin(t, P, L, w, key, name, metric) {
+    const fmt = metric === "cost" ? usd : tok;
+    // Each panel gets half the row, minus the 12px gap, its 12px padding and 1px border on each side.
+    const W = Math.max(240, ((this.limW ?? 900) - 12) / 2 - 26), H = 150, Lm = 54, R = 64, T = 8, B = 18;
+    const pw = W - Lm - R, ph = H - T - B;
+    const t0 = Date.parse(w.start), t1 = Date.parse(w.end), now = Date.now();
+    const used = w.series.length ? w.series[w.series.length - 1][metric] : 0;
+    const mine = w.calibration?.[metric]?.limit;
+    const plans = w.plans.filter((p) => p.metric === metric);
+    const max = Math.max(used, mine ?? 0, ...plans.map((p) => p.limit), 1e-9) * 1.08;
+    const x = (ms) => Lm + Math.max(0, Math.min(1, (ms - t0) / (t1 - t0))) * pw, y = (v) => T + ph - (v / max) * ph;
+    const els = [], layer = (path, color) => els.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(path, color)));
+    for (const f of [0, 0.5, 1]) {
+      els.push(div().absolute().left(Lm).top(y(max * f)).w(pw).h(1).bg(alpha(t.border, f ? "55" : "cc")));
+      els.push(div().absolute().left(0).top(y(max * f) - 7).w(Lm - 6).text_right().text_size(10).font_family("monospace").text_color(t.dim).child(fmt(max * f)));
+    }
+    // Limit lines: yours (solid) and the plans (dashed), labelled at the right edge.
+    const line = (v, label, solid) => {
+      const yy = y(v);
+      let pb = PathBuilder.stroke(solid ? 2 : 1);
+      if (!solid) pb = pb.dash_array([5, 4]);
+      layer(pb.move_to(Lm, yy).line_to(Lm + pw, yy).build(), solid ? t.foreground : alpha(t.muted, "cc"));
+      els.push(div().absolute().left(Lm + pw + 4).top(yy - 7).w(R - 4).truncate().text_size(10).text_color(solid ? t.foreground : t.dim).child(label));
+    };
+    for (const p of plans) line(p.limit, p.plan[0].toUpperCase() + p.plan.slice(1), false);
+    if (mine) line(mine, "You (est.)", true);
+    // Usage so far.
+    if (w.series.length) {
+      const pts = [[x(t0), y(0)], ...w.series.map((s) => [x(Date.parse(s.t)), y(s[metric])]), [x(Math.min(now, t1)), y(used)]];
+      layer(PathBuilder.fill().add_polygon([...pts, [x(Math.min(now, t1)), y(0)]], true).build(), alpha(t.accent, "2a"));
+      let pb = PathBuilder.stroke(2).move_to(pts[0][0], pts[0][1]);
+      for (const [px, py] of pts.slice(1)) pb = pb.line_to(px, py);
+      layer(pb.build(), t.accent);
+    }
+    els.push(div().absolute().left(x(Math.min(now, t1))).top(T).w(1).h(ph).bg(alpha(t.foreground, "55")));
+    els.push(div().absolute().left(Lm).top(H - 14).text_size(10).text_color(t.dim).child(`${MONTHS[new Date(t0).getMonth()]} ${new Date(t0).getDate()} ${hhmm(w.start).slice(0, 5)}`));
+    els.push(div().absolute().left(Lm + pw - 80).top(H - 14).w(80).text_right().text_size(10).text_color(t.dim).child(w.live ? `resets ${hhmm(w.end).slice(0, 5)}` : "now"));
+    const feat = w.groups.project.find((g) => g.key === w.feature_project);
+    const list = (id, title, rows, colOf) => {
+      const top = rows.slice(0, 5), rest = rows.slice(5).reduce((n, r) => n + r[metric], 0);
+      const all = rest > 0 ? [...top, { key: `${rows.length - 5} more`, [metric]: rest, other: true }] : top;
+      const mx = Math.max(...all.map((r) => r[metric]), 1e-9);
+      return v_flex().id(id).flex_1().min_w(150).gap(3)
+        .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title.toUpperCase()))
+        .children(all.map((r, i) => {
+          const hot = r.key === w.feature_project;
+          return h_flex().id(`${id}-${i}`).gap(6).items_center().tooltip(`${r.key}: ${fmt(r[metric])} · ${pct(r[metric] / (used || 1))} of the window`)
+            .child(div().w(104).flex_none().truncate().text_size(11).text_color(hot ? t.foreground : r.other ? t.dim : t.muted).when(hot, (el) => el.font_semibold()).child(r.key))
+            .child(div().w(60).flex_none().h(8).child(div().h(8).rounded(2).bg(hot ? t.accent : colOf(r)).w(Math.max(2, Math.round((r[metric] / mx) * 60)))))
+            .child(div().text_size(10.5).font_family("monospace").text_color(t.dim).child(pct(r[metric] / (used || 1))));
+        }));
+    };
+    const neutral = () => alpha(t.muted, "aa");
+    return v_flex().id(`lw-${key}`).w_full().min_w(0).gap(8)
+      .child(h_flex().gap(10).items_end()
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(name))
+        .child(div().text_size(22).font_semibold().text_color(w.pct >= 80 ? (this.colors(t).fail) : t.foreground).child(w.pct != null ? `${Math.round(w.pct)}%` : "–"))
+        .child(div().pb(3).text_size(11).text_color(t.dim).child(w.live
+          ? `used · resets in ${secs((Date.parse(w.end) - now) / 1000)}`
+          : key === "five_hour" ? "rolling last 5 hours (no reading yet)" : "rolling last 7 days (no reading yet)")))
+      .when(w.pct != null, (el) => el.child(this.gauge(t, w.pct / 100, w.pct >= 80 ? this.colors(t).fail : t.foreground)))
+      .child(div().text_size(11).text_color(t.muted).child(
+        `${fmt(used)} used${mine ? ` of ~${fmt(mine)} (est.)` : ""} · this feature ${fmt(feat?.[metric] ?? 0)} (${pct((feat?.[metric] ?? 0) / (used || 1))})`))
+      .child(div().id(`lw-${key}-plot`).relative().w(W).h(H).children(els))
+      .child(h_flex().gap(14).flex_wrap().items_start()
+        .child(list(`lp-${key}`, "By project", w.groups.project, neutral))
+        .child(list(`la-${key}`, "By agent", w.groups.agent, neutral))
+        .child(list(`lm-${key}`, "By model", w.groups.model, (r) => P.model(r.key))));
+  }
+
+  // Cumulative spend (or tokens). The x axis is active minutes: idle stretches (waiting on you,
+  // overnight) are cut out and marked with a dashed break, so the slope shows where usage happens.
+  costOverTime(t, k) {
+    const s = k.series, n = s.length, vi = this.tk() ? 2 : 1, fmt = (v) => this.mf(v);
+    const W = Math.max(320, (this.costW ?? 900) - 26), H = 190, L = 54, R = 12, T = 12, B = 22;
+    const pw = W - L - R, ph = H - T - B, max = Math.max(this.tk() ? 1 : 0.01, s[n - 1][vi]);
+    const x = (i) => L + (n > 1 ? (i / (n - 1)) * pw : pw / 2), y = (v) => T + ph - (v / max) * ph;
+    const ms = s.map(([ts]) => Date.parse(ts));
+    const marks = (k.phase_marks ?? []).map(([ts, p]) => [Date.parse(ts), p]);
+    const phaseAt = (m) => { let p = marks[0]?.[1] ?? "spec"; for (const [ts, q] of marks) if (ts <= m + 59000) p = q; return p; };
+    const els = [];
+    const layer = (path, color) => els.push(div().absolute().left(0).top(0).w(W).h(H).child(window.paint_path(path, color)));
+    let start = 0;
+    for (let i = 1; i <= n; i++) {
+      if (i < n && phaseAt(ms[i]) === phaseAt(ms[start])) continue;
+      const half = pw / Math.max(1, n - 1) / 2;
+      const x1 = x(start) - (start ? half : 0), x2 = i < n ? x(i) - half : x(n - 1);
+      const p = phaseAt(ms[start]);
+      els.push(div().absolute().left(x1).top(T).w(Math.max(1, x2 - x1)).h(ph).bg(alpha(t.foreground, els.length % 4 ? "05" : "0a"))
+        .border_l(1).border_color(alpha(t.border, "aa")));
+      if (x2 - x1 > 38) els.push(div().absolute().left(x1 + 4).top(T + 2).text_size(10).text_color(t.dim).child(PHASE_NAME[p] ?? p));
+      start = i;
+    }
+    for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+      const v = max * f, yy = y(v);
+      els.push(div().absolute().left(L).top(yy).w(pw).h(1).bg(alpha(t.border, f ? "66" : "cc")));
+      els.push(div().absolute().left(0).top(yy - 7).w(L - 6).text_right().text_size(10).font_family("monospace").text_color(t.dim).child(fmt(v)));
+    }
+    for (let i = 1; i < n; i++) if (ms[i] - ms[i - 1] > 10 * 60000) {
+      const bx = (x(i - 1) + x(i)) / 2;
+      layer(PathBuilder.stroke(1).dash_array([3, 3]).move_to(bx, T).line_to(bx, T + ph).build(), alpha(t.muted, "aa"));
+    }
+    if (n > 1) {
+      const pts = s.map((r, i) => [x(i), y(r[vi])]);
+      layer(PathBuilder.fill().add_polygon([[x(0), T + ph], ...pts, [x(n - 1), T + ph]], true).build(), alpha(t.accent, "26"));
+      let pb = PathBuilder.stroke(2).move_to(pts[0][0], pts[0][1]);
+      for (const [px, py] of pts.slice(1)) pb = pb.line_to(px, py);
+      layer(pb.build(), t.accent);
+    }
+    els.push(div().absolute().left(L).top(H - 16).text_size(10).text_color(t.dim).child(hhmm(s[0][0])));
+    els.push(div().absolute().right(R).top(H - 16).text_size(10).text_color(t.dim).child(`${MONTHS[new Date(ms[n - 1]).getMonth()]} ${new Date(ms[n - 1]).getDate()} ${hhmm(s[n - 1][0])}`));
+    const hi = this.costHover;
+    if (hi != null && hi >= 0 && hi < n) {
+      const hx = x(hi), hy = y(s[hi][vi]), prev = hi ? s[hi - 1][vi] : 0;
+      els.push(div().absolute().left(hx).top(T).w(1).h(ph).bg(alpha(t.foreground, "66")));
+      els.push(div().absolute().left(hx - 4).top(hy - 4).size(8).rounded(4).bg(t.accent).border(2).border_color(t.chrome));
+      const left = hx > W - 220 ? hx - 214 : hx + 10;
+      els.push(v_flex().absolute().left(left).top(T + 16).w(204).p(8).gap(2).rounded(6).bg(t.chrome).border(1).border_color(t.border)
+        .child(div().text_size(11).font_semibold().text_color(t.foreground).child(`${MONTHS[new Date(ms[hi]).getMonth()]} ${new Date(ms[hi]).getDate()} ${hhmm(s[hi][0])} · ${PHASE_NAME[phaseAt(ms[hi])] ?? ""}`))
+        .child(div().text_size(11).text_color(t.muted).child(`so far ${fmt(s[hi][vi])} · this minute ${fmt(s[hi][vi] - prev)}`)));
+    }
+    const plot = div().id("cost-plot").relative().w(W).h(H).children(els)
+      .on_mouse_move((e, cx) => {
+        const lx = e.local_position?.x ?? 0;
+        const i = n > 1 ? Math.round(((lx - L) / pw) * (n - 1)) : 0;
+        const v = lx < L - 4 || lx > W - R + 4 ? null : Math.max(0, Math.min(n - 1, i));
+        if (v !== this.costHover) { this.costHover = v; cx.notify(); }
+      })
+      .on_hover((h, cx) => { if (!h && this.costHover != null) { this.costHover = null; cx.notify(); } });
+    return this.card(t, "cost-time")
+      .on_size_change((sz, cx) => { if (Math.abs((this.costW ?? 0) - sz.width) > 2) { this.costW = sz.width; cx.notify(); } })
+      .child(this.title(t, this.tk() ? "Cumulative tokens (this feature)" : "Cumulative cost (this feature)", `${n} active minutes · idle gaps cut (dashed) · hover for detail`))
+      .child(plot);
+  }
+
+  // A horizontal bar made of segments (2px gaps), scaled to `max` over `w` pixels.
+  stack(id, segs, max, w, h = 14) {
+    const live = segs.filter((g) => g.v > 0);
+    return h_flex().id(id).w(w).flex_none().h(h).gap(2).items_center()
+      .children(live.map((g, i) => div().id(`${id}-${i}`).h(h).rounded(3).bg(g.col)
+        .w(Math.max(2, Math.round((g.v / Math.max(1e-9, max)) * w) - 2)).tooltip(g.tip ?? "")));
+  }
+
+  legendRow(t, items) {
+    return h_flex().gap(14).flex_wrap().items_center().text_size(11).text_color(t.dim)
+      .children(items.map(([col, label]) => h_flex().gap(5).items_center().child(div().size(9).rounded(2).bg(col)).child(label)));
+  }
+
+  costSplit(t, k, P) {
+    const models = k.by_model.map((m) => m.model), T = this.tk(), f = (v) => this.mf(v), total = this.mv(k);
+    const pm = (p, m) => (T ? p.models_tokens?.[m] : p.models[m]) || 0;
+    const who = (p) => `conductor ${f(T ? p.conductor_tokens : p.conductor)} · agents ${f(T ? p.agents_tokens : p.agents)}`;
+    const BW = 220, maxP = Math.max(...k.by_phase.map((p) => this.mv(p)), 1e-9);
+    const phase = this.card(t, "cost-phase").flex_1().min_w(380)
+      .child(this.title(t, T ? "Tokens by phase" : "Cost by phase", "hover a bar for detail"))
+      .child(this.legendRow(t, models.map((m) => [P.model(m), m])))
+      .children(k.by_phase.map((p) => h_flex().id(`cp-${p.phase}`).gap(10).items_center()
+        .child(div().w(72).text_size(12).text_color(t.foreground).child(PHASE_NAME[p.phase] ?? p.phase))
+        .child(this.stack(`cps-${p.phase}`, models.map((m) => ({ v: pm(p, m), col: P.model(m),
+          tip: `${PHASE_NAME[p.phase]} · ${m}: ${f(pm(p, m))}\n${who(p)}\n${usd(p.cost)} · ${tok(p.total_tokens)} tokens · cached ${pct(p.cache_hit)}` })), maxP, BW))
+        .child(div().w(56).text_right().text_size(12).font_family("monospace").text_color(t.foreground).child(f(this.mv(p))))
+        .child(div().w(36).text_right().text_size(11).text_color(t.dim).child(pct(this.mv(p) / total)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(who(p)))));
+    const maxM = Math.max(...k.by_model.map((m) => this.mv(m)), 1e-9);
+    const model = this.card(t, "cost-model").flex_1().min_w(320)
+      .child(this.title(t, T ? "Tokens by model" : "Cost by model", T ? "and what they cost" : "and what each model consumed"))
+      .children(k.by_model.map((m) => v_flex().id(`cm-${m.model}`).gap(3)
+        .child(h_flex().gap(10).items_center()
+          .child(h_flex().w(84).gap(6).items_center().child(div().size(9).rounded(2).bg(P.model(m.model))).child(div().text_size(12).text_color(t.foreground).child(m.model)))
+          .child(this.stack(`cms-${m.model}`, [{ v: this.mv(m), col: P.model(m.model), tip: `${m.model}: ${f(this.mv(m))}` }], maxM, 160))
+          .child(div().w(56).text_right().text_size(12).font_family("monospace").text_color(t.foreground).child(f(this.mv(m))))
+          .child(div().w(36).text_right().text_size(11).text_color(t.dim).child(pct(this.mv(m) / total))))
+        .child(div().pl(94).text_size(11).text_color(t.dim).child(T
+          ? `${usd(m.cost)} · ${m.turns} turns · cached ${pct(m.cache_hit)}`
+          : `${tok(m.total_tokens)} tokens · ${m.turns} turns · cached ${pct(m.cache_hit)}`))));
+    return h_flex().id("cost-split").gap(12).flex_wrap().items_start().child(phase).child(model);
+  }
+
+  // Tokens vs dollars by kind: the cache-read share of tokens is huge but cheap; writes and output
+  // are where the money is.
+  costKinds(t, k, P) {
+    const W = Math.max(280, (this.costW ?? 900) - 112);
+    const tot = Object.values(k.tokens).reduce((a, b) => a + b, 0) || 1;
+    const bar = (id, label, val, total, fmt) => h_flex().id(id).gap(10).items_center()
+      .child(div().w(70).text_size(12).text_color(t.foreground).child(label))
+      .child(this.stack(`${id}-s`, KINDS.map(([kk, name]) => ({ v: val[kk], col: P.kind[kk],
+        tip: `${name}: ${fmt(val[kk])} (${pct(val[kk] / total)})` })), total, W, 18));
+    const labels = (val, total, fmt) => h_flex().pl(80).gap(14).flex_wrap().text_size(11).text_color(t.dim)
+      .children(KINDS.map(([kk, name]) => div().child(`${name} ${fmt(val[kk])} · ${pct(val[kk] / total)}`)));
+    return this.card(t, "cost-kinds")
+      .child(this.title(t, "Tokens vs cost by kind", "share of all tokens, and of all dollars"))
+      .child(this.legendRow(t, KINDS.map(([kk, name]) => [P.kind[kk], name])))
+      .child(bar("ck-tok", "Tokens", k.tokens, tot, tok)).child(labels(k.tokens, tot, tok))
+      .child(bar("ck-usd", "Cost", k.cost_by_kind, k.cost || 1, usd)).child(labels(k.cost_by_kind, k.cost || 1, usd));
+  }
+
+  costTypes(t, k, P) {
+    const rows = [...k.by_type].sort((a, b) => this.mv(b) - this.mv(a)), total = this.mv(k);
+    const max = Math.max(...rows.map((r) => this.mv(r)), 1e-9);
+    return this.card(t, "cost-types")
+      .child(this.title(t, this.tk() ? "Tokens by agent type" : "Cost by agent type", "total, runs and average per run"))
+      .children(rows.map((r) => h_flex().id(`cty-${r.type}`).gap(10).items_center()
+        .child(div().w(170).truncate().text_size(12).text_color(t.foreground).child(r.type))
+        .child(this.stack(`ctys-${r.type}`, [{ v: this.mv(r), col: P.model(r.models[0] ?? ""), tip: `${r.type}: ${this.mf(this.mv(r))} · ${r.models.join(", ")}` }], max, 220))
+        .child(div().w(56).text_right().text_size(12).font_family("monospace").text_color(t.foreground).child(this.mf(this.mv(r))))
+        .child(div().w(36).text_right().text_size(11).text_color(t.dim).child(pct(this.mv(r) / total)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(`${r.runs} run${r.runs > 1 ? "s" : ""} · ${this.mf(this.mv(r) / r.runs)}/run · ${this.tk() ? usd(r.cost) : tok(r.total_tokens) + " tokens"} · ${r.models.join(", ")}`))));
+  }
+
+  costAgents(t, k, P) {
+    const T = this.tk(), rows = [...k.agents].sort((a, b) => this.mv(b) - this.mv(a));
+    const max = Math.max(...rows.map((r) => this.mv(r)), 1e-9);
+    const head = (w, label, right) => div().w(w).flex_none().when(Boolean(right), (el) => el.text_right()).child(label);
+    const ctx = (r) => r.window
+      ? h_flex().w(120).flex_none().gap(6).items_center()
+        .child(div().w(60).flex_none().child(this.gauge(t, r.peak_ctx / r.window)))
+        .child(div().text_size(11).font_family("monospace").text_color(t.dim).child(tok(r.peak_ctx)))
+      : div().w(120).flex_none();
+    const phases = (r) => Object.entries(T ? r.phases_tokens ?? {} : r.phases).sort((a, b) => b[1] - a[1]).map(([p, v]) => `${PHASE_NAME[p] ?? p} ${this.mf(v)}`).join(" · ");
+    return this.card(t, "cost-agents")
+      .child(this.title(t, "Per agent", `${rows.length} entities, ${T ? "most tokens" : "costliest"} first · the conductor is the main session`))
+      .child(h_flex().gap(10).px(6).text_size(10.5).font_semibold().text_color(t.dim)
+        .child(div().flex_1().min_w(0).child("AGENT")).child(head(70, "MODEL")).child(head(150, T ? "TOKENS" : "COST"))
+        .child(head(56, "", true)).child(head(64, T ? "COST" : "TOKENS", true)).child(head(48, "CACHED", true)).child(head(120, "PEAK CONTEXT")).child(head(150, "PHASES")))
+      .children(rows.map((r, i) => h_flex().id(`cag-${i}`).gap(10).items_center().px(6).py(3).rounded(6).hover((x) => x.bg(t.hover))
+        .tooltip(`${r.label}\n${KINDS.map(([kk, name]) => `${name}: ${tok(r.tokens[kk])} · ${usd(r.cost_by_kind[kk])}`).join("\n")}\n${r.turns} turns`)
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground)
+          .when(r.type === "conductor", (el) => el.font_semibold()).child(r.type === "conductor" ? "◆ conductor" : r.label))
+        .child(div().w(70).flex_none().truncate().text_size(11).text_color(t.muted).child(r.model || "–"))
+        .child(this.stack(`cags-${i}`, [{ v: this.mv(r), col: P.model(r.model || "") }], max, 150, 10))
+        .child(div().w(56).flex_none().text_right().text_size(12).font_family("monospace").text_color(t.foreground).child(this.mf(this.mv(r))))
+        .child(div().w(64).flex_none().text_right().text_size(11).font_family("monospace").text_color(t.dim).child(T ? usd(r.cost) : tok(r.total_tokens)))
+        .child(div().w(48).flex_none().text_right().text_size(11).text_color(t.dim).child(pct(r.cache_hit)))
+        .child(ctx(r))
+        .child(div().w(150).flex_none().truncate().text_size(11).text_color(t.dim).child(phases(r)))));
+  }
+
   artifacts(t) {
     return h_flex().gap(6).flex_wrap().children(this.snap.artifacts.map((a) =>
       div().id(`art-${a.name}`).px(8).h(22).rounded(5).border(1).border_color(this.sel?.path === a.path ? t.accent : t.border)
@@ -783,8 +1150,8 @@ export default class FactoryDashboard extends View {
     const tab = (id, label) => this.hot(div().id(`tab-${id}`).border(1).border_color(alpha(t.border, "00")).px(10).h(26).rounded(6).flex().items_center().cursor_pointer()
       .bg(this.tab === id ? t.hover : t.chrome).text_size(12)
       .text_color(this.tab === id ? t.foreground : t.muted)
-      .on_click((_e, cx) => { this.tab = id; cx.notify(); }).child(label), `tab-${id}`, t);
-    return h_flex().gap(4).child(tab("run", "Run")).child(tab("graph", "Graph")).child(tab("agents", "Agents")).child(tab("timeline", "Timeline"));
+      .on_click((_e, cx) => { this.tab = id; if (id === "cost" && !this.lim) this.loadLimits(cx); cx.notify(); }).child(label), `tab-${id}`, t);
+    return h_flex().gap(4).child(tab("run", "Run")).child(tab("graph", "Graph")).child(tab("agents", "Agents")).child(tab("timeline", "Timeline")).child(tab("cost", "Cost"));
   }
 
   viewer(t) {
@@ -911,6 +1278,7 @@ export default class FactoryDashboard extends View {
     const body = this.tab === "graph" ? [this.graph(t, c)]
       : this.tab === "agents" ? [this.agentList(t, c)]
       : this.tab === "timeline" ? [this.timeline(t)]
+      : this.tab === "cost" ? this.costView(t, c)
       : (this.snap.state.phase === "review" || this.snap.state.phase === "learn" || this.snap.state.phase === "done"
           // The live phase's section first: review rounds while reviewing, slices while building.
           ? [this.pipeline(t, c), this.now(t, c), this.review(t, c), this.durations(t, c), this.build(t, c)]

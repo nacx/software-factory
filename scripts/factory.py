@@ -15,6 +15,10 @@
   status <slug>                        ground truth for the conductor: running agents, who is waiting on
                                        the human, review round progress and the next action (any phase)
   usage <slug>                         tokens and model per agent and for the conductor sessions
+  cost <slug>                          cost (API list prices), tokens and context, by model/phase/agent (JSON)
+  limits [<slug>] | limits install     account-wide usage in the current 5-hour and weekly windows, the plan
+                                       usage recorded by the factory status line, and estimated limits (JSON);
+                                       `install` sets up that status line
   transcript <jsonl> <out.md>          render a subagent transcript as markdown
   render-md <file.md> [--theme dark|light]  split markdown into text + rendered Mermaid PNGs (dashboard)
   herdr detect | install-mod | dashboard <slug> | open-worktree <slug>   (optional; no-ops outside Herdr)
@@ -913,12 +917,59 @@ def model_label(m):
     return f"{mm.group(1)} {mm.group(2)}{'.' + mm.group(3) if mm.group(3) else ''}" if mm else m
 
 
+# API list prices in USD per million tokens: (input, output, cache read). Cache writes are 1.25x input
+# for the 5-minute TTL and 2x for the 1-hour TTL; fast mode doubles every rate. Source: the claude-api
+# skill's model table (cached 2026-11-03). Haiku 5.5's cache read rate is assumed at 0.1x input.
+PRICES_AS_OF = "2026-11-03"
+PRICES = {
+    "fable-5-2": (8, 40, 0.20), "mythos-5-2": (8, 40, 0.20),
+    "fable-5-1": (10, 50, 0.25), "mythos-5-1": (10, 50, 0.25),
+    "fable-5": (10, 50, 1.0), "mythos-5": (10, 50, 1.0),
+    "opus-5-5": (4, 20, 0.20), "opus-5": (5, 25, 0.5),
+    "opus-4-8": (5, 25, 0.5), "opus-4-7": (5, 25, 0.5), "opus-4-6": (5, 25, 0.5),
+    "sonnet-5-5": (2, 10, 0.10), "sonnet-5": (2, 10, 0.2), "sonnet-4-6": (3, 15, 0.3),
+    "haiku-5-5": (0.10, 0.50, 0.01), "haiku-4-5": (1, 5, 0.1),
+}
+# Prompts above the threshold are billed at these rates instead.
+LONG_PRICES = {"haiku-5-5": (100_000, (0.50, 2.50, 0.05))}
+WINDOWS = {"haiku-4-5": 200_000}  # context window; every other current model has 1M
+
+
+def model_key(m):
+    """claude-opus-5-5[1m] / claude-haiku-4-5-20251001 → opus-5-5 / haiku-4-5."""
+    m = re.sub(r"\[.*?\]$", "", re.sub(r"^claude-", "", m or ""))
+    return re.sub(r"-\d{8}$", "", m)
+
+
+def message_cost(model, u):
+    """USD for one API response, split by token kind, or None when the model has no price."""
+    key = model_key(model)
+    rates = PRICES.get(key)
+    if not rates:
+        return None
+    cc = u.get("cache_creation") or {}
+    w1h = cc.get("ephemeral_1h_input_tokens") or 0
+    w5 = (u.get("cache_creation_input_tokens") or 0) - w1h
+    prompt = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+    long = LONG_PRICES.get(key)
+    if long and prompt > long[0]:
+        rates = long[1]
+    k = (2 if u.get("speed") == "fast" else 1) / 1e6
+    i, o, r = rates
+    return {"input": (u.get("input_tokens") or 0) * i * k,
+            "cache_write": (w5 * 1.25 * i + w1h * 2 * i) * k,
+            "cache_read": (u.get("cache_read_input_tokens") or 0) * r * k,
+            "output": (u.get("output_tokens") or 0) * o * k}
+
+
 def transcript_usage(path, since=None):
-    """Token totals and model of one transcript. A response split into several content blocks repeats
-    its usage on every line, so lines are counted once per message id. `since` skips what a session
-    did before it was bound to the feature."""
+    """Token totals, model, cost and peak context of one transcript, plus per-minute buckets (by
+    model) so spend can be split by phase and drawn over time. A response split into several
+    content blocks repeats its usage on every line, so lines are counted once per message id.
+    `since` skips what a session did before it was bound to the feature."""
     tot = dict.fromkeys(TOKEN_KEYS, 0)
-    seen, models = set(), {}
+    seen, models, buckets, unpriced = set(), {}, {}, set()
+    peak, cost, cw1h = 0, 0.0, 0
     try:
         with open(path) as f:
             for raw in f:
@@ -932,23 +983,43 @@ def transcript_usage(path, since=None):
                 u = m.get("usage")
                 if m.get("role") != "assistant" or not isinstance(u, dict):
                     continue
-                if since and (d.get("timestamp") or "") < since:
+                ts = d.get("timestamp") or ""
+                if since and ts < since:
                     continue
                 key = m.get("id") or d.get("uuid")
                 if key in seen:
                     continue
                 seen.add(key)
-                tot["input"] += u.get("input_tokens") or 0
-                tot["cache_write"] += u.get("cache_creation_input_tokens") or 0
-                tot["cache_read"] += u.get("cache_read_input_tokens") or 0
-                tot["output"] += u.get("output_tokens") or 0
-                if m.get("model") and not m["model"].startswith("<"):
-                    models[m["model"]] = models.get(m["model"], 0) + 1
+                model = m.get("model") or ""
+                if model.startswith("<"):
+                    continue
+                toks = {"input": u.get("input_tokens") or 0, "cache_write": u.get("cache_creation_input_tokens") or 0,
+                        "cache_read": u.get("cache_read_input_tokens") or 0, "output": u.get("output_tokens") or 0}
+                for k2 in TOKEN_KEYS:
+                    tot[k2] += toks[k2]
+                cw1h += (u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+                peak = max(peak, toks["input"] + toks["cache_write"] + toks["cache_read"])
+                if model:
+                    models[model] = models.get(model, 0) + 1
+                c = message_cost(model, u)
+                if c is None:
+                    unpriced.add(model_label(model) or "unknown")
+                    c = dict.fromkeys(TOKEN_KEYS, 0.0)
+                cost += sum(c.values())
+                b = buckets.setdefault((ts[:16], model_label(model) or "?"), {
+                    "t": ts[:16], "model": model_label(model) or "?", "turns": 0,
+                    **{f"t_{x}": 0 for x in TOKEN_KEYS}, **{f"c_{x}": 0.0 for x in TOKEN_KEYS}})
+                b["turns"] += 1
+                for x in TOKEN_KEYS:
+                    b[f"t_{x}"] += toks[x]
+                    b[f"c_{x}"] += c[x]
     except OSError:
         return None
     model = max(models, key=models.get) if models else None
     return {**tot, "turns": len(seen), "model": model, "model_label": model_label(model),
-            "models": sorted(models)}
+            "models": sorted(models), "cost": round(cost, 6), "cache_write_1h": cw1h, "peak_ctx": peak,
+            "window": WINDOWS.get(model_key(model), 1_000_000) if model else None,
+            "unpriced": sorted(unpriced), "buckets": sorted(buckets.values(), key=lambda b: b["t"])}
 
 
 def cached_usage(fdir, path, since=None):
@@ -962,13 +1033,14 @@ def cached_usage(fdir, path, since=None):
         cache = json.loads(cfile.read_text())
     except (OSError, ValueError):
         cache = {}
-    key = f"{path}|{since or ''}"
+    key = f"v2|{path}|{since or ''}"
     sig = [stt.st_size, stt.st_mtime]
     hit = cache.get(key)
     if hit and hit.get("sig") == sig:
         return hit["usage"]
     u = transcript_usage(path, since)
     if u is not None:
+        cache = {k: v for k, v in cache.items() if k.startswith("v2|")}  # drop entries of older formats
         cache[key] = {"sig": sig, "usage": u}
         try:
             cfile.write_text(json.dumps(cache))
@@ -1020,6 +1092,385 @@ def add_usage(fdir, agents, evs):
             "all": total([ag, co])}
 
 
+def cost_report(fdir, agents, evs):
+    """Where the money goes: cost and tokens globally, per model, per phase, per agent type and per
+    agent (the conductor sessions count as one entity), plus cumulative cost over time. Each
+    minute of spend is put in the phase that was active then, for agents and conductor alike."""
+    # Spend after learn is done (PR, follow-up questions) goes in its own "done" bucket.
+    marks = [(e["ts"], "done" if e.get("phase") == "learn" and e.get("status") == "done" else e.get("phase"))
+             for e in evs if e["type"] == "phase" and e.get("phase")
+             and (e.get("status") in ("start", "back") or (e.get("phase") == "learn" and e.get("status") == "done"))]
+
+    def phase_at(t):
+        cur = marks[0][1] if marks else "spec"
+        for ts, ph in marks:
+            if ts[:16] <= t:
+                cur = ph
+            else:
+                break
+        return cur
+
+    zero = lambda: {**{f"t_{x}": 0 for x in TOKEN_KEYS}, **{f"c_{x}": 0.0 for x in TOKEN_KEYS}, "turns": 0}
+
+    def add(acc, b):
+        for k, v in b.items():
+            if k in acc:
+                acc[k] += v
+
+    def fin(acc):
+        t = {x: acc[f"t_{x}"] for x in TOKEN_KEYS}
+        c = {x: round(acc[f"c_{x}"], 6) for x in TOKEN_KEYS}
+        prompt = t["input"] + t["cache_write"] + t["cache_read"]
+        return {"tokens": t, "cost_by_kind": c, "cost": round(sum(c.values()), 6), "turns": acc["turns"],
+                "total_tokens": prompt + t["output"], "cache_hit": round(t["cache_read"] / prompt, 4) if prompt else None}
+
+    ents = []
+    sess = session_transcripts(evs)
+    conductor = [cached_usage(fdir, path, since) for path, since in sess.values() if path]
+    conductor = [u for u in conductor if u]
+    if conductor:
+        ents.append({"id": "conductor", "label": "conductor", "type": "conductor", "status": None,
+                     "buckets": [b for u in conductor for b in u.get("buckets", [])],
+                     "peak_ctx": max(u.get("peak_ctx") or 0 for u in conductor),
+                     "window": max(u.get("window") or 0 for u in conductor) or None,
+                     "model": ", ".join(sorted({u["model_label"] for u in conductor if u.get("model_label")})),
+                     "unpriced": [m for u in conductor for m in u.get("unpriced", [])], "ctx_phase": None})
+    for a in agents:
+        u = a.get("usage") or {}
+        ents.append({"id": a.get("id"), "label": a.get("role") or a.get("type") or "agent",
+                     "type": (a.get("type") or "helper").replace("factory:", ""), "status": a.get("status"),
+                     "buckets": u.get("buckets", []), "peak_ctx": u.get("peak_ctx"), "window": u.get("window"),
+                     "model": u.get("model_label"), "unpriced": u.get("unpriced", []),
+                     "ctx_phase": (a.get("ctx") or {}).get("phase"), "round": (a.get("ctx") or {}).get("round")})
+
+    total, by_model, by_phase, by_type, minutes = zero(), {}, {}, {}, {}
+    rows = []
+    for e in ents:
+        acc, phases, ptoks = zero(), {}, {}
+        for b in e["buckets"]:
+            ph = phase_at(b["t"])
+            add(acc, b)
+            add(total, b)
+            add(by_model.setdefault(b["model"], zero()), b)
+            p = by_phase.setdefault(ph, {"all": zero(), "models": {}, "models_tokens": {}, "conductor": 0.0, "agents": 0.0,
+                                         "conductor_tokens": 0, "agents_tokens": 0})
+            add(p["all"], b)
+            cb = sum(b[f"c_{x}"] for x in TOKEN_KEYS)
+            tb = sum(b[f"t_{x}"] for x in TOKEN_KEYS)
+            p["models"][b["model"]] = p["models"].get(b["model"], 0.0) + cb
+            p["models_tokens"][b["model"]] = p["models_tokens"].get(b["model"], 0) + tb
+            who = "conductor" if e["type"] == "conductor" else "agents"
+            p[who] += cb
+            p[who + "_tokens"] += tb
+            phases[ph] = phases.get(ph, 0.0) + cb
+            ptoks[ph] = ptoks.get(ph, 0) + tb
+            mm = minutes.setdefault(b["t"], [0.0, 0])
+            mm[0] += cb
+            mm[1] += tb
+        if not e["buckets"] and e["type"] != "conductor":
+            continue
+        t = by_type.setdefault(e["type"], {"acc": zero(), "runs": 0, "models": set()})
+        add(t["acc"], acc)
+        t["runs"] += 1
+        if e["model"]:
+            t["models"].add(e["model"])
+        r = fin(acc)
+        main_phase = max(phases, key=phases.get) if phases else e["ctx_phase"]
+        rows.append({"id": e["id"], "label": e["label"], "type": e["type"], "status": e["status"],
+                     "model": e["model"], "phase": main_phase, "phases": {k: round(v, 6) for k, v in phases.items()}, "phases_tokens": ptoks,
+                     "peak_ctx": e["peak_ctx"], "window": e["window"], **r})
+    rows.sort(key=lambda r: -r["cost"])
+    run, runt, series = 0.0, 0, []
+    for m in sorted(minutes):
+        run += minutes[m][0]
+        runt += minutes[m][1]
+        series.append([m + ":00Z" if len(m) == 16 else m, round(run, 6), runt])
+    out = fin(total)
+    unpriced = sorted({m for e in ents for m in e["unpriced"]})
+    return {**out, "currency": "USD", "prices_as_of": PRICES_AS_OF, "unpriced": unpriced,
+            "by_model": sorted([{"model": m, **fin(a)} for m, a in by_model.items()], key=lambda r: -r["cost"]),
+            "by_phase": [{"phase": ph, **fin(by_phase[ph]["all"]), "models": {k: round(v, 6) for k, v in by_phase[ph]["models"].items()},
+                          "models_tokens": by_phase[ph]["models_tokens"],
+                          "conductor": round(by_phase[ph]["conductor"], 6), "agents": round(by_phase[ph]["agents"], 6),
+                          "conductor_tokens": by_phase[ph]["conductor_tokens"], "agents_tokens": by_phase[ph]["agents_tokens"]}
+                         for ph in PHASES + ["done"] if ph in by_phase],
+            "by_type": sorted([{"type": k, "runs": v["runs"], "models": sorted(v["models"]), **fin(v["acc"]),
+                                "avg": round(fin(v["acc"])["cost"] / v["runs"], 6) if v["runs"] else 0}
+                               for k, v in by_type.items()], key=lambda r: -r["cost"]),
+            "agents": rows, "series": series,
+            "phase_marks": [[ts, ph] for ts, ph in marks]}
+
+
+# ---------------------------------------------------------------- plan limits
+# Plan limits are account-wide: every Claude session on the account counts. So this looks at every
+# local transcript (main sessions and subagents) of the last 8 days, cached per file, and at the
+# plan usage the factory status line records (scripts/statusline.py → GLOBAL/limits.jsonl).
+# Anthropic publishes no token figures for plan limits, only multiples of Pro, so the limit is
+# estimated: tokens used in a window / the percentage Claude Code reported for that window.
+PLAN_MULT = {"pro": (1, 1), "max": (5, 5), "ultra": (None, 10)}  # (5-hour, weekly) multiples of Pro
+METRICS = {"tokens": "all tokens", "tokens_nocr": "tokens excluding cache reads", "cost": "API-equivalent $"}
+
+
+def global_home():
+    # Not via paths(): that needs a git repo, and the dashboard runs this from anywhere.
+    return Path(os.environ.get("SOFTWARE_FACTORY_HOME", str(Path.home() / ".software-factory")))
+
+
+def scan_transcript(path):
+    """Per-minute buckets [minute, model, input, cache_write, cache_read, output, cost] of one transcript."""
+    seen, buckets, cwd = set(), {}, None
+    try:
+        with open(path) as f:
+            for raw in f:
+                if cwd is None and '"cwd"' in raw:
+                    m = re.search(r'"cwd":"([^"]*)"', raw)
+                    cwd = m.group(1) if m else None
+                if '"usage"' not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                m = d.get("message") or {}
+                u = m.get("usage")
+                if m.get("role") != "assistant" or not isinstance(u, dict) or (m.get("model") or "").startswith("<"):
+                    continue
+                key = m.get("id") or d.get("uuid")
+                if key in seen:
+                    continue
+                seen.add(key)
+                c = message_cost(m.get("model"), u) or {}
+                k = ((d.get("timestamp") or "")[:16], model_label(m.get("model")) or "?")
+                b = buckets.setdefault(k, [k[0], k[1], 0, 0, 0, 0, 0.0])
+                b[2] += u.get("input_tokens") or 0
+                b[3] += u.get("cache_creation_input_tokens") or 0
+                b[4] += u.get("cache_read_input_tokens") or 0
+                b[5] += u.get("output_tokens") or 0
+                b[6] += sum(c.values())
+    except OSError:
+        return None
+    return {"cwd": cwd, "buckets": sorted(buckets.values())}
+
+
+def account_usage(days=8):
+    """Every local transcript touched in the last `days`, as buckets with its project and agent kind."""
+    root = claude_home() / "projects"
+    cfile = global_home() / "usage-index.json"
+    try:
+        cache = json.loads(cfile.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    cutoff = datetime.now(timezone.utc).timestamp() - days * 86400
+    out, fresh, dirty = [], {}, False
+    for f in root.glob("*/**/*.jsonl"):
+        try:
+            stt = f.stat()
+        except OSError:
+            continue
+        if stt.st_mtime < cutoff:
+            continue
+        key, sig = str(f), [stt.st_size, stt.st_mtime]
+        hit = cache.get(key)
+        if not hit or hit.get("sig") != sig:
+            sc = scan_transcript(f)
+            if sc is None:
+                continue
+            kind = "main session"
+            if f.parent.name == "subagents":
+                try:
+                    kind = json.loads(f.with_suffix(".meta.json").read_text()).get("agentType") or "subagent"
+                except (OSError, ValueError):
+                    kind = "subagent"
+            hit = {"sig": sig, "kind": kind.replace("factory:", ""), **sc}
+            dirty = True
+        fresh[key] = hit
+        out.append(hit)
+    if dirty or len(fresh) != len(cache):
+        try:
+            cfile.parent.mkdir(parents=True, exist_ok=True)
+            cfile.write_text(json.dumps(fresh))
+        except OSError:
+            pass
+    return out
+
+
+def read_limit_samples(days=35):
+    try:
+        lines = (global_home() / "limits.jsonl").read_text().splitlines()
+    except OSError:
+        return []
+    cutoff = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - days * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    out = []
+    for ln in lines:
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if (d.get("ts") or "") >= cutoff:
+            out.append(d)
+    return out
+
+
+def iso_min(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M")
+
+
+def metric_of(b, m):
+    return b[6] if m == "cost" else (b[2] + b[3] + b[5]) if m == "tokens_nocr" else (b[2] + b[3] + b[4] + b[5])
+
+
+def statusline_configured(samples):
+    """The plan-usage recorder is in use: settings.json runs it, or it recorded something lately
+    (people with their own status line call it with --record-only)."""
+    try:
+        cmd = (json.loads((claude_home() / "settings.json").read_text()).get("statusLine") or {}).get("command") or ""
+    except (OSError, ValueError, AttributeError):
+        cmd = ""
+    if "statusline.py" in cmd:
+        return True
+    week_ago = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 7 * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    return any((s.get("ts") or "") >= week_ago for s in samples)
+
+
+def limits_report(feature_cwd=None):
+    """Current 5-hour and weekly windows: usage (tokens and $) split by project, model, token kind and
+    agent kind; cumulative series; the reported percentages; and limits estimated per metric.
+    Without the status line recorder there is nothing to compare against: {"configured": false}."""
+    samples = read_limit_samples()
+    if not statusline_configured(samples):
+        return {"configured": False}
+    entries = account_usage()
+    latest = samples[-1] if samples else None
+    now_s = datetime.now(timezone.utc).timestamp()
+    rows = [(b, e) for e in entries for b in e["buckets"]]
+    proj = lambda e: Path(e.get("cwd") or "?").name or "?"
+
+    def usage_between(a, z, m):
+        return sum(metric_of(b, m) for b, _ in rows if a <= b[0] < z)
+
+    # Calibrate: each recorded percentage p (≥ 5%) of a window that started at s says limit ≈ usage(s..t) / p.
+    calib = {}
+    for wname, span in (("five_hour", 5 * 3600), ("seven_day", 7 * 86400)):
+        est = {m: [] for m in METRICS}
+        for smp in samples:
+            w = smp.get(wname)
+            if not w or not w.get("resets_at") or (w.get("pct") or 0) < 5:
+                continue
+            a, z = iso_min(w["resets_at"] - span), smp["ts"][:16] + "~"
+            for m in METRICS:
+                u = usage_between(a, z, m)
+                if u > 0:
+                    est[m].append(u / (w["pct"] / 100))
+        res = {}
+        for m, xs in est.items():
+            if not xs:
+                continue
+            xs.sort()
+            med = xs[len(xs) // 2]
+            mean = sum(xs) / len(xs)
+            sd = (sum((x - mean) ** 2 for x in xs) / len(xs)) ** 0.5
+            res[m] = {"limit": med, "n": len(xs), "cv": round(sd / mean, 3) if mean else None}
+        tok_ms = [m for m in ("tokens", "tokens_nocr") if m in res]
+        res["best_tokens"] = min(tok_ms, key=lambda m: (res[m]["cv"] if res[m]["n"] > 2 else 9)) if tok_ms else None
+        calib[wname] = res
+
+    cfg = {}
+    try:
+        cfg = json.loads((global_home() / "limits.json").read_text())
+    except (OSError, ValueError):
+        pass
+    seat = cfg.get("seat_as", "max")
+
+    windows = {}
+    for wname, span, step in (("five_hour", 5 * 3600, 1), ("seven_day", 7 * 86400, 30)):
+        w = (latest or {}).get(wname) if latest else None
+        live = bool(w and w.get("resets_at") and w["resets_at"] > now_s)
+        end = w["resets_at"] if live else now_s
+        start = end - span if live else now_s - span
+        a, z = iso_min(start), iso_min(now_s) + "~"
+        sel = [(b, e) for b, e in rows if a <= b[0] < z]
+        tot = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "cost": 0.0}
+        groups = {"project": {}, "model": {}, "agent": {}}
+        series = {}
+        for b, e in sel:
+            for i, k in enumerate(("input", "cache_write", "cache_read", "output")):
+                tot[k] += b[2 + i]
+            tot["cost"] += b[6]
+            vals = {m: metric_of(b, m) for m in METRICS}
+            for g, key in (("project", proj(e)), ("model", b[1]), ("agent", e.get("kind") or "?")):
+                acc = groups[g].setdefault(key, {m: 0 for m in METRICS})
+                for m in METRICS:
+                    acc[m] += vals[m]
+            t = datetime.strptime(b[0], "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc).timestamp()
+            slot = int((t - start) // (step * 60))
+            acc = series.setdefault(slot, {m: 0 for m in METRICS})
+            for m in METRICS:
+                acc[m] += vals[m]
+        cum, run = [], {m: 0 for m in METRICS}
+        for slot in sorted(series):
+            for m in METRICS:
+                run[m] += series[slot][m]
+            cum.append({"t": iso_min(start + slot * step * 60) + ":00Z", **{m: round(v, 4) for m, v in run.items()}})
+        mine = calib.get(wname, {})
+        idx = 0 if wname == "five_hour" else 1
+        plans = []
+        for m in METRICS:
+            lim = (mine.get(m) or {}).get("limit")
+            if not lim:
+                continue
+            base = lim / PLAN_MULT[seat][idx] if PLAN_MULT[seat][idx] else None
+            for name, mult in PLAN_MULT.items():
+                if base and mult[idx]:
+                    plans.append({"plan": name, "metric": m, "limit": base * mult[idx]})
+        feat = Path(feature_cwd).name if feature_cwd else None
+        windows[wname] = {
+            "live": live, "start": iso_min(start) + ":00Z", "end": iso_min(end) + ":00Z",
+            "pct": w.get("pct") if live else None, "reported_at": latest["ts"] if live else None,
+            "totals": {**tot, "tokens": tot["input"] + tot["cache_write"] + tot["cache_read"] + tot["output"],
+                       "tokens_nocr": tot["input"] + tot["cache_write"] + tot["output"]},
+            "groups": {g: sorted([{"key": k, **v} for k, v in d.items()], key=lambda r: -r["tokens"]) for g, d in groups.items()},
+            "series": cum, "calibration": mine, "plans": plans, "feature_project": feat}
+    return {"configured": True, "windows": windows, "samples": len(samples), "seat_as": seat, "metrics": METRICS,
+            "plan_mult": PLAN_MULT}
+
+
+def install_statusline():
+    """Copy the status line script to GLOBAL and point ~/.claude/settings.json at it (if no status line is set)."""
+    dst = global_home() / "statusline.py"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(PLUGIN_ROOT / "scripts" / "statusline.py", dst)
+    sf = claude_home() / "settings.json"
+    try:
+        settings = json.loads(sf.read_text())
+    except (OSError, ValueError):
+        settings = {}
+    cur = settings.get("statusLine")
+    want = {"type": "command", "command": f"python3 {dst}"}
+    if cur and cur != want:
+        return {"installed": str(dst), "settings": "unchanged: a different statusLine is already set", "current": cur}
+    if cur != want:
+        settings["statusLine"] = want
+        sf.write_text(json.dumps(settings, indent=2) + "\n")
+    return {"installed": str(dst), "settings": str(sf), "statusLine": want}
+
+
+def cmd_limits(args):
+    """limits [<slug>] → JSON report; limits install → install the recording status line."""
+    if args and args[0] == "install":
+        print(json.dumps(install_statusline(), indent=2))
+        return
+    cwd = None
+    if args:
+        try:
+            cwd = read_state(feature_dir(args[0])).get("worktree")
+        except (SystemExit, OSError, TypeError):
+            cwd = None
+    try:
+        print(json.dumps(limits_report(cwd)))
+    except Exception as e:  # the dashboard hides the panel on failure; say why for anyone running it by hand
+        print(json.dumps({"configured": False, "error": f"{type(e).__name__}: {e}"}))
+
+
 def tok(n):
     n = n or 0
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
@@ -1043,6 +1494,14 @@ def cmd_usage(args):
         print(row.format(label, "", tok(u["input"]), tok(u["cache_write"]), tok(u["cache_read"]),
                          tok(u["output"]), ""))
     print("(+N: times the agent was continued with SendMessage)")
+
+
+def cmd_cost(args):
+    fdir = feature_dir(args[0])
+    evs = read_events(fdir)
+    agents = build_agents(evs)
+    add_usage(fdir, agents, evs)
+    print(json.dumps(cost_report(fdir, agents, evs), indent=2))
 
 
 def cmd_snapshot(args):
@@ -1082,6 +1541,10 @@ def cmd_snapshot(args):
     rounds = parse_rounds(fdir)
     agents = build_agents(evs)
     usage = add_usage(fdir, agents, evs)
+    cost = cost_report(fdir, agents, evs)
+    for a in agents:  # the buckets are only for the cost report; keep the snapshot small
+        if a.get("usage"):
+            a["usage"] = {k: v for k, v in a["usage"].items() if k != "buckets"}
     session = next((e for e in reversed(evs) if e["type"] == "session"), None)
 
     running = [a for a in agents if a["status"] == "running"]
@@ -1115,7 +1578,7 @@ def cmd_snapshot(args):
         "max_rounds": int(st.get("max_rounds") or 10), "agents": agents, "running": len(running),
         "durations": phase_times(evs, agents, phase, now()),
         "graph": build_graph(phases, agents, slices, rounds, evs, st),
-        "session": session, "next": nxt, "artifacts": artifacts, "events": evs, "usage": usage,
+        "session": session, "next": nxt, "artifacts": artifacts, "events": evs, "usage": usage, "cost": cost,
     }))
 
 
@@ -1483,7 +1946,7 @@ def main():
           "sync": cmd_sync, "event": cmd_event, "session": cmd_session,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
           "transcript": cmd_transcript, "render-md": cmd_render_md, "herdr": cmd_herdr,
-          "status": cmd_status, "collect": cmd_collect, "usage": cmd_usage}.get(cmd)
+          "status": cmd_status, "collect": cmd_collect, "usage": cmd_usage, "cost": cmd_cost, "limits": cmd_limits}.get(cmd)
     if not fn:
         sys.exit(__doc__)
     fn(args)

@@ -53,6 +53,7 @@ Optional, each one adds something but nothing breaks without it:
 | [`gh`](https://cli.github.com) (authenticated) | Start a feature from a GitHub issue (`/factory:feature #123`) | Pass the idea as text or a doc path |
 | [Herdr](https://herdr.dev) | Each feature's worktree opens automatically as a space nested under the repo, running its session; a live dashboard tab per feature (phases, agents, review rounds, graph, document preview with rendered diagrams) | You open the feature's session yourself with the printed `cd <worktree> && claude …`; progress is reported in the session and by `/factory:feature status`; no dashboard |
 | [mermaid-cli](https://github.com/mermaid-js/mermaid-cli) (`mmdc`) | Mermaid diagrams in `design.md` render as images in the dashboard's document preview, and the design phase checks they render | Diagrams show as source in the dashboard; read them in any Mermaid-aware viewer (GitHub, VS Code, etc.) |
+| The factory status line | The dashboard's Cost view shows your plan's 5-hour and weekly limits and what fills them ([setup](#plan-limits-optional)) | The plan-limits row is hidden; costs and tokens per feature still show |
 | Your stacks' toolchains (`go`, `cargo`, `npm`, `terraform`, `buf`, …) | Build, tests, lint and `buf breaking` checks | The factory reports which checks couldn't run |
 
 ### Installing mermaid-cli
@@ -135,6 +136,55 @@ The **Run** view shows where the feature is in the lifecycle, what is running no
 and every review round with its verdict and findings. Click any phase or artifact to read it beside the
 run, with Mermaid diagrams rendered and code coloured. See the [dashboard tour](#dashboard-tour) below.
 
+The **Cost** view shows where a feature's tokens and money go: totals, cumulative usage over time, and
+splits by phase, model, token kind, agent type and agent, with the peak context each one reached. Switch
+it between **$ Cost** (API list prices; on a subscription, read it as API-equivalent value) and
+**Tokens**.
+
+### Plan limits (optional)
+
+On a Claude subscription (Pro, Max, Ultra or Team), the Cost view can also show how close you are to your
+**5-hour and weekly limits**, and what fills them: usage in the current windows across every local Claude
+Code session (not just the feature), split by project, agent type and model, with your estimated limit
+and the Pro, Max and Ultra levels drawn as lines.
+
+Claude Code only passes the limit percentages to a [status line](https://code.claude.com/docs/en/statusline)
+script, so this needs the factory's status line. It shows `5h 23% (resets 18:40) · week 41% (resets Sat
+21:00)` under the prompt and records each reading to `~/.software-factory/limits.jsonl`. Without it the
+plan-limits row isn't shown, and everything else works the same.
+
+If you have no status line yet, install it with:
+
+```
+python3 ~/.claude/plugins/marketplaces/software-factory/scripts/factory.py limits install
+```
+
+That copies the script to `~/.software-factory/statusline.py` (so plugin updates don't break your status
+line) and adds this to `~/.claude/settings.json`, which you can also do by hand:
+
+```json
+"statusLine": { "type": "command", "command": "python3 ~/.software-factory/statusline.py" }
+```
+
+If you already have a status line, the command leaves it alone. Copy the script yourself
+(`cp ~/.claude/plugins/marketplaces/software-factory/scripts/statusline.py ~/.software-factory/`) and
+feed it the same input from yours with `--record-only`, which records without printing, for example:
+
+```bash
+#!/bin/bash
+input=$(cat)
+echo "$input" | python3 ~/.software-factory/statusline.py --record-only
+echo "$input" | your-existing-status-line
+```
+
+Readings start with the next response in any session. Anthropic publishes no token figures for plan
+limits, only multiples of Pro (Max 5×; Ultra 10× weekly, with no 5-hour limit), so the limits are
+estimated: tokens used in a window ÷ the percentage Claude Code reported for it. The estimates settle
+after a few windows. The Pro, Max and Ultra lines assume your plan is Max; if it isn't, set it in
+`~/.software-factory/limits.json`, for example `{"seat_as": "pro"}` (`pro`, `max` or `ultra`).
+Usage on claude.ai or other machines counts toward your limits but isn't in the local transcripts, so
+the dashboard can't see it.
+
 Try the dashboard with mock data:
 
 ```
@@ -145,7 +195,7 @@ herdr-app do tab.new '{"mod":"factory-dashboard","name":"factory demo","props":{
 ### Dashboard tour
 
 A 30-second walkthrough of the dashboard on the demo feature: the Run view, the design preview, the
-three graph layouts, agents and timeline.
+three graph layouts, agents and timeline (it predates the Cost view).
 
 https://github.com/user-attachments/assets/46a7504f-9995-435e-a6d8-2bfea6f5586e
 
