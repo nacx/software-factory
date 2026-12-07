@@ -6,7 +6,7 @@
 // the factory skills and its Claude Code hooks). Left: the run. Right: the selected artifact/report.
 
 import { View, div, image, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, TextView, ScrollHandle, Editor, EditorState } from "gpui-base";
+import { v_flex, h_flex, TextView, ScrollHandle, Scrollbar, Editor, EditorState } from "gpui-base";
 import { exec, readTextFile, props, theme, run, agents, checking, shared, setShared } from "herdr";
 const theme_ = theme;
 
@@ -563,8 +563,12 @@ export default class FactoryDashboard extends View {
     const inner = div().id(`${id}-canvas`).relative().w(W).h(H).flex_none().when(Boolean(this.tourV), (el) => el.left(-(this.tourX ?? 0)))
       .on_click((_e, cx) => { if (this.focus) { this.focus = null; cx.notify(); } })
       .children(children);
-    const sc = h_flex().id(`${id}-scroll`).w_full().overflow_x_scrollbar();
-    return (scroll || this.tourV ? sc.track_scroll(scroll ?? this.gscroll) : sc).child(inner).child(div().id(`${id}-end`).flex_none().w(1).h(1));
+    // A plain scroll area plus its own always-visible bar: overflow_x_scrollbar's bar follows the
+    // theme and only shows while scrolling, so a mouse user never sees there is more to the right.
+    const sc = h_flex().id(`${id}-scroll`).w_full().overflow_x_scroll();
+    const area = (scroll || this.tourV ? sc.track_scroll(scroll ?? this.gscroll) : sc).child(inner).child(div().id(`${id}-end`).flex_none().w(1).h(1));
+    return v_flex().id(`${id}-wrap`).w_full().child(area)
+      .child(div().id(`${id}-bar`).w_full().h(10).flex_none().child(Scrollbar.horizontal(`${id}-scroll`).mode("always")));
   }
 
   // ---- Flow: one column per stage, left → right; stage bands on top; auto-scrolls to the live end.
