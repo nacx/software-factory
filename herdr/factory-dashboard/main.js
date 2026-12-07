@@ -7,7 +7,7 @@
 
 import { View, div, image, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, TextView, ScrollHandle, Editor, EditorState } from "gpui-base";
-import { exec, readTextFile, props, theme, run, agents, checking } from "herdr";
+import { exec, readTextFile, props, theme, run, agents, checking, shared, setShared } from "herdr";
 const theme_ = theme;
 
 const PHASE_LABEL = { spec: "Spec", design: "Design", plan: "Plan", build: "Build", review: "Review", learn: "Learn" };
@@ -19,6 +19,12 @@ const LANG = { typescript: "js", ts: "js", tsx: "js", javascript: "js", jsx: "js
   rust: "rs", python: "py", bash: "sh", shell: "sh", zsh: "sh", console: "sh", yml: "yaml", toml: "yaml",
   jsonc: "json", terraform: "tf", protobuf: "proto", proto3: "proto" };
 const CODE_LINE = 18, CODE_PAD = 20;
+// The document viewer's share of the dashboard's width: dragged by the splitter, remembered across
+// dashboards and restarts. Double-clicking the splitter puts it back to half.
+const VIEW_KEY = "factory-dashboard.viewer_width", VIEW_MIN = 0.2, VIEW_MAX = 0.85;
+const clampView = (f) => Math.min(VIEW_MAX, Math.max(VIEW_MIN, Number.isFinite(f) ? f : 0.5));
+// Trackpad pinch → Herdr's own zoom (the one Cmd+= / Cmd+- drive), one step per this much pinch.
+const PINCH_STEP = 0.12;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 // Splits Markdown into runs of text, fenced code blocks and ```mermaid diagrams (numbered in order,
@@ -112,6 +118,9 @@ export default class FactoryDashboard extends View {
     if (props()?.doc) this.sel = { title: props().title ?? base(props().doc), path: props().doc, text: null };
     this.costMode = props()?.cost_mode ?? "usd"; // cost tab: "usd" or "tokens"
     this.lim = null;          // account-wide plan-limit report (factory.py limits)
+    this.viewFrac = clampView(Number(shared(VIEW_KEY) ?? 0.5));
+    this.drag = null;         // splitter drag in progress
+    this.pinch = 0;           // pinch accumulated towards the next zoom step
     this.load(cx);
     if (checking()) return;
     cx.timer.every(2000, (cx) => this.load(cx));
@@ -1156,7 +1165,9 @@ export default class FactoryDashboard extends View {
 
   viewer(t) {
     const s = this.sel;
-    return v_flex().id("viewer").flex_1().h_full().min_w(0).min_h(0).border_l(1).border_color(t.border).bg(t.surface ?? t.chrome)
+    return v_flex().id("viewer").when(Boolean(props()?.doc), (el) => el.flex_1())
+      .when(!props()?.doc, (el) => el.flex_none().w(`${(this.viewFrac * 100).toFixed(2)}%`))
+      .h_full().min_w(0).min_h(0).border_l(1).border_color(t.border).bg(t.surface ?? t.chrome)
       .child(h_flex().px(14).h(36).flex_none().items_center().gap(10).border_b(1).border_color(t.border)
         .child(div().flex_1().truncate().text_size(12).font_semibold().text_color(t.foreground).child(s.title))
         .child(div().text_size(11).text_color(t.dim).truncate().max_w(260).child(base(s.path)))
@@ -1175,6 +1186,45 @@ export default class FactoryDashboard extends View {
             .child(div().relative().top(-this.tourDY).child(this.doc(t, s)))
           : div().id("v-scroll").flex_1().min_h(0).overflow_y_scrollbar()
             .child(this.doc(t, s)));
+  }
+
+  // The grip between the run and the document: drag to resize, double-click for half and half.
+  splitter(t) {
+    return div().id("v-split").flex_none().w(5).h_full().cursor_col_resize()
+      .bg(this.drag ? alpha(t.accent, "66") : alpha(t.accent, "00")).hover((s) => s.bg(alpha(t.accent, "40")))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count >= 2) { this.drag = null; this.setView(0.5); }
+        else this.drag = { frac: this.viewFrac };
+        cx.notify();
+      });
+  }
+  setView(f) {
+    this.viewFrac = clampView(f);
+    try { setShared(VIEW_KEY, Number(this.viewFrac.toFixed(3))); } catch {}
+  }
+  // Pointer moves anywhere in the window while dragging. Positions are against the dashboard's own
+  // box, so the share needs no zoom conversion.
+  dragMove(e, cx) {
+    if (!this.drag) return;
+    if (e.pressed_button !== "left") { this.endDrag(cx); return; }
+    const w = e.bounds?.width;
+    if (!w) return;
+    const f = clampView(1 - e.local_position.x / w);
+    if (Math.abs(f - this.viewFrac) > 0.001) { this.viewFrac = f; cx.notify(); }
+  }
+  endDrag(cx) {
+    if (!this.drag) return;
+    this.drag = null;
+    this.setView(this.viewFrac);
+    cx.notify();
+  }
+  // Pinch to zoom: Herdr zooms the whole app (as Cmd+= / Cmd+- / Cmd+0 do), mods included.
+  onPinch(e) {
+    if (e.touch_phase === "started" || e.touch_phase === "ended" || e.touch_phase === "cancelled") { this.pinch = 0; return; }
+    this.pinch += e.delta;
+    while (this.pinch >= PINCH_STEP) { run("app.zoom_in"); this.pinch -= PINCH_STEP; }
+    while (this.pinch <= -PINCH_STEP) { run("app.zoom_out"); this.pinch += PINCH_STEP; }
   }
 
   modeToggle(t) {
@@ -1269,7 +1319,8 @@ export default class FactoryDashboard extends View {
   render() {
     const t = theme();
     const c = this.colors(t);
-    if (props()?.doc) return h_flex().size_full().bg(t.surface ?? t.chrome).child(this.viewer(t));
+    if (props()?.doc) return h_flex().id("doc-root").size_full().bg(t.surface ?? t.chrome)
+      .on_pinch((e) => this.onPinch(e)).child(this.viewer(t));
     if (!this.snap) {
       return v_flex().size_full().bg(t.surface ?? t.chrome).p(24).gap(8)
         .child(div().text_color(t.foreground).font_semibold().child("Software factory"))
@@ -1293,9 +1344,13 @@ export default class FactoryDashboard extends View {
         : div().id("left-scroll").flex_1().min_h(0).overflow_y_scrollbar()
           .child(v_flex().p(14).gap(12).children(body)))
       .when(Boolean(this.error), (el) => el.child(div().px(16).py(6).text_size(11).text_color(c.fail).child(this.error)));
-    const main = h_flex().size_full().items_start().bg(t.surface ?? t.chrome)
+    const main = h_flex().id("main").size_full().items_start().bg(t.surface ?? t.chrome)
+      .on_pinch((e) => this.onPinch(e))
+      .on_window_mouse_move((e, cx) => this.dragMove(e, cx))
+      .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx))
+      .when(Boolean(this.drag), (el) => el.cursor_col_resize())
       .child(left)
-      .when(Boolean(this.sel), (el) => el.child(this.viewer(t)));
+      .when(Boolean(this.sel), (el) => el.child(this.splitter(t)).child(this.viewer(t)));
     if (!this.tourCap) return main;
     return div().relative().size_full().child(main)
       .child(h_flex().absolute().left(0).bottom(18).w_full().justify_center()
