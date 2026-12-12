@@ -113,6 +113,30 @@ Inject extra review skills for a round: `/factory:review <slug> +code-review:med
 See where the tokens went, per agent and model: `python3 <plugin>/scripts/factory.py usage <slug>` (the
 dashboard's Agents view shows the same).
 
+## Lean and full modes
+
+Every feature runs in one of two modes. Spec, design and plan are the same in both; the modes differ in
+how many agents build and review the code.
+
+| | **lean** (default) | **full** |
+|---|---|---|
+| Build | the feature's session implements every slice itself | a fresh implementer agent per slice |
+| Acceptance tests | an isolated test-writer agent | same |
+| Review | one combined reviewer, plus security / API / UX / UI / infra specialists when the diff calls for them; it also gives the verdict | reviewers scaled by diff size and risk (checklist, practices, architecture, security, specialists) and an approver |
+| Rounds | up to 3 | up to 10 |
+
+Both modes give every round's reviewers one shared context pack (the diff, changed files, callers, the
+relevant brain), so reviewers don't each re-explore the code.
+
+```
+/factory:feature <idea> --full   # or --lean; the default is project.md → mode: (lean)
+/factory:review <slug> --full    # switch a lean feature to full review from the next round
+```
+
+The plan gate also offers to approve in the other mode, and recommends full when a plan touches
+authentication, secrets, infrastructure, public APIs or data migrations. To compare the modes on real
+numbers (tokens, cost, time, rounds, findings fixed): `python3 <plugin>/scripts/factory.py compare`.
+
 ## Worktrees
 
 Each feature gets its own git worktree, branched from `origin/<default>`, as soon as its slug is agreed,
@@ -139,7 +163,8 @@ Nothing needs configuring: the factory detects Herdr and installs its dashboard 
 all of this is skipped.
 
 The **Graph → Loop** view (the screenshot at the top) shows the factory as one diagram, with live
-counters and the FIX loop between the approver and the implementer; Flow and Swimlanes show every agent
+counters and the FIX loop between the approver and the implementer (in lean mode, the combined reviewer's
+verdict and the conductor); Flow and Swimlanes show every agent
 and hand-off over time.
 
 The **Run** view shows where the feature is in the lifecycle, what is running now and what comes next,
