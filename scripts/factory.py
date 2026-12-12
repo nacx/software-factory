@@ -19,6 +19,8 @@
                                        brain.sync auto|ask|off; exit 3 = conflict or rejected push
   brain gitignore                      write the brain's .gitignore (machine-local files never shared)
   feature-for-cwd                      print the slug whose worktree is the current worktree
+  review-round <slug> [N]              start review round N: write the shared context pack (context.md,
+                                       diff.patch, round.json) and print the reviewers for the feature's mode
   hook                                 Claude Code hook entrypoint (JSON on stdin)
   snapshot <slug|feature_dir>          JSON view of a feature for the dashboard
   collect <slug>                       re-save reports of finished agents from their transcripts
@@ -1162,6 +1164,258 @@ def file_review_report(fdir, aid, report):
     return out
 
 
+# ---------------------------------------------------------------- review round: context pack + reviewers
+
+GENERATED_RE = re.compile(r"(\.pb\.go|_pb2(_grpc)?\.pyi?|\.pb\.(ts|js)|\.gen\.\w+|_generated\.\w+|(^|/)generated/|"
+                          r"(^|/)vendor/|(^|/)node_modules/|\.lock$|-lock\.(json|yaml)$|(^|/)go\.sum$|\.min\.(js|css)$|"
+                          r"(^|/)dist/)")
+DEP_MANIFEST_RE = re.compile(r"(^|/)(go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|package\.json|package-lock\.json|"
+                             r"pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|"
+                             r"Gemfile(\.lock)?|pom\.xml|build\.gradle(\.kts)?)$")
+TRIGGERS = {
+    "api": [(re.compile(r"\.proto$|(^|/)buf(\.gen|\.work)?\.yaml$|(openapi|swagger)[^/]*\.(ya?ml|json)$", re.I),
+             "API contract files")],
+    "infra": [(re.compile(r"\.(tf|tfvars|hcl)$|(^|/)Chart\.yaml$|(^|/)(charts|helm|k8s|kubernetes|manifests|deploy)/|"
+                          r"kustomization\.ya?ml$|(^|/)Dockerfile[^/]*$|docker-compose[^/]*\.ya?ml$|"
+                          r"(^|/)\.github/workflows/|\.gitlab-ci\.yml$", re.I), "infrastructure or CI files")],
+    "ui": [(re.compile(r"\.(tsx|jsx|vue|svelte|css|scss|sass|less|html)$", re.I), "frontend UI files")],
+    "ux": [(re.compile(r"\.(tsx|jsx|vue|svelte|html)$|(^|/)(cmd|cli|commands?)/|(^|/)cli\.\w+$", re.I),
+            "a user-facing surface (CLI or UI)")],
+    "security": [(re.compile(r"auth|login|token|secret|passw|credential|crypto|cert|tls|session|permission|rbac|"
+                             r"(^|/)acl|polic|iam|oauth|jwt|saml|sanitiz|upload", re.I), "security-sensitive paths"),
+                 (DEP_MANIFEST_RE, "dependency changes")],
+}
+SECURITY_LINES_RE = re.compile(
+    r"passw|secret|api[_-]?key|private[_-]?key|bearer|\bjwt\b|crypto|hmac|\bmd5\b|\bsha1\b|exec\.Command|os/exec|"
+    r"subprocess|child_process|\beval\(|innerHTML|dangerouslySetInnerHTML|\bSELECT\b.+\bFROM\b|\.(Query|Exec)\(|"
+    r"yaml\.load\(|pickle\.loads|\bunsafe\b|http\.(Get|Post)\(|requests\.(get|post)\(|filepath\.Join|os\.(Open|Create)\(|"
+    r"chmod|0o?777|InsecureSkipVerify|verify\s*=\s*False", re.I)
+IAM_LINES_RE = re.compile(r"\biam\b|polic|\brole\b|security_group|ingress|egress|\bsecret|kms|cidr", re.I)
+UX_LINES_RE = re.compile(r"(fmt\.(Print|Fprint|Errorf)|console\.(log|error)|println!|eprintln!|print\(|"
+                         r"\.(String|Bool|Int)Var\(|flag\.|cobra|clap|argparse|status\.Error\()", re.I)
+GENERIC_STEMS = {"index", "main", "mod", "lib", "init", "__init__", "utils", "util", "types", "test", "tests",
+                 "helpers", "common", "config", "constants", "errors", "doc", "readme", "app", "server", "client"}
+REVIEWER_AGENTS = {"combined": "factory:combined-reviewer", "checklist": "factory:checklist-reviewer",
+                   "architecture": "factory:architecture-reviewer", "practices": "factory:practices-reviewer",
+                   "security": "factory:security-reviewer", "api": "factory:api-reviewer",
+                   "ux": "factory:ux-reviewer", "ui": "factory:ui-reviewer", "infra": "factory:infra-reviewer"}
+
+
+def size_tier(lines, files):
+    return "small" if lines <= 150 and files <= 8 else "medium" if lines <= 600 else "large"
+
+
+def diff_triggers(files, added_lines):
+    """Specialist reviewers a diff calls for, each with the reasons (paths and added-line heuristics)."""
+    trig = {}
+    for name, rules in TRIGGERS.items():
+        for rx, why in rules:
+            hits = [f for f in files if rx.search(f) and not GENERATED_RE.search(f)]
+            if hits:
+                trig.setdefault(name, []).append(f"{why}: " + ", ".join(hits[:4]) + (" …" if len(hits) > 4 else ""))
+    sec = sorted({m.group(0).lower() for l in added_lines for m in [SECURITY_LINES_RE.search(l)] if m})
+    if sec:
+        trig.setdefault("security", []).append("added code uses " + ", ".join(sec[:6]))
+    if "ux" not in trig and any(UX_LINES_RE.search(l) for l in added_lines):
+        trig["ux"] = ["added code prints output, defines flags or returns user-facing errors"]
+    return trig
+
+
+def previous_rescope(fdir, n):
+    """Full mode, round ≥ 2: the reviewers the previous verdict asked to re-run."""
+    try:
+        vt = (Path(fdir) / "review" / f"round-{n - 1}" / "verdict.md").read_text()
+    except OSError:
+        return None
+    m = re.search(r"^##\s+Re-review scope[^\n]*\n(.*?)(?=^##\s|\Z)", vt, re.M | re.S)
+    if not m:
+        return None
+    text = m.group(1).lower()
+    names = [k for k in REVIEWER_AGENTS if k != "combined" and re.search(rf"\b{k}\b", text)]
+    for old, new in (("consistency", "checklist"), ("test", "checklist"), ("spec", "checklist")):
+        if re.search(rf"\b{old}", text) and new not in names:
+            names.append(new)
+    return names
+
+
+def select_reviewers(mode, n, tier, trig, has_new_files, rescope, last_round):
+    """[(name, why)] for a round. Lean: one combined reviewer plus triggered specialists. Full: scaled by
+    size and risk, with consistency/tests/spec merged into the checklist reviewer."""
+    sel = []
+    if mode == "lean":
+        sel.append(("combined", "lean mode: architecture, consistency, practices, tests and spec in one pass"))
+        for s in ("security", "api", "ux", "ui", "infra"):
+            if s in trig:
+                sel.append((s, "; ".join(trig[s])))
+        return sel
+    if n >= 2 and rescope is not None:
+        for s in rescope:
+            sel.append((s, "re-review scope of the previous verdict"))
+        for s in ("practices",):  # the approver always re-runs practices; checklist covers consistency
+            if s not in rescope:
+                sel.append((s, "always re-run on fixes"))
+        if "checklist" not in [x[0] for x in sel]:
+            sel.append(("checklist", "consistency is always re-run on fixes" +
+                        ("; its spec pass covers the full range in the last round" if last_round else "")))
+        for s in ("security", "api", "ux", "ui", "infra"):
+            if s in trig and s not in [x[0] for x in sel]:
+                sel.append((s, "the fixes touch: " + "; ".join(trig[s])))
+        return sel
+    sel.append(("checklist", "always: consistency, tests and spec compliance"))
+    sel.append(("practices", "always: correctness and stack best practices"))
+    if tier != "small" or has_new_files:
+        sel.append(("architecture", f"{tier} diff" + ("; adds files" if has_new_files else "")))
+    if "security" in trig or tier == "large":
+        sel.append(("security", "; ".join(trig.get("security", [])) or "large diff"))
+    for s in ("api", "ux", "ui", "infra"):
+        if s in trig:
+            sel.append((s, "; ".join(trig[s])))
+    return sel
+
+
+def related_code(wt, files, limit=40):
+    """Files outside the diff that reference a changed file's name: where a reviewer looks for callers."""
+    out, seen = [], set(files)
+    for f in files:
+        stem = Path(f).stem.split(".")[0]
+        if len(stem) < 4 or stem.lower() in GENERIC_STEMS:
+            continue
+        r = git("grep", "-l", "-w", "-I", "--", stem, cwd=wt)
+        for hit in r.stdout.splitlines()[:12]:
+            if hit not in seen and not GENERATED_RE.search(hit):
+                seen.add(hit)
+                out.append((hit, stem))
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+def project_stacks(brain):
+    """Lower-case stack names from project.md → Stacks & layout (first table column)."""
+    try:
+        text = (Path(brain) / "project.md").read_text()
+    except OSError:
+        return set()
+    m = re.search(r"^##\s+Stacks[^\n]*\n(.*?)(?=^##\s|\Z)", text, re.M | re.S)
+    rows = [l.split("|")[1].strip().lower() for l in (m.group(1) if m else "").splitlines()
+            if l.startswith("|") and not re.match(r"^\|\s*(-|stack\b)", l, re.I)]
+    return {re.sub(r"[^a-z]", "", r.split()[0]) for r in rows if r}
+
+
+def review_learnings(path, stacks=None, limit=8):
+    """Learnings entries (## rule + bullets) that apply to review; with `stacks` (global learnings),
+    only those for the project's stacks or `any`."""
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return []
+    blocks = re.split(r"(?m)^(?=## )", re.sub(r"<!--.*?-->", "", text, flags=re.S))
+    out = []
+    for b in blocks:
+        if not b.startswith("## ") or not re.search(r"applies to:.*review", b, re.I):
+            continue
+        if stacks is not None:
+            sm = re.search(r"^-\s*Stacks?:\s*(.+)$", b, re.M | re.I)
+            tags = set(re.findall(r"[a-z]+", sm.group(1).lower())) if sm else {"any"}
+            if not tags & (stacks | {"any"}):
+                continue
+        out.append(b.strip())
+    return out[:limit]
+
+
+def cmd_review_round(args):
+    """review-round <slug> [N]: write review/round-N/{context.md,diff.patch,round.json} and print which
+    reviewers to launch for the feature's mode."""
+    if not args:
+        sys.exit("usage: review-round <slug> [N]")
+    p = need_paths()
+    fdir = feature_dir(args[0])
+    st = read_state(fdir)
+    wt = st.get("worktree")
+    if not wt or not Path(wt).is_dir():
+        sys.exit("error: the feature has no worktree on this machine (state.local.md)")
+    rdir = fdir / "review"
+    done = [int(re.sub(r"\D", "", d.name) or 0) for d in rdir.glob("round-*")] if rdir.is_dir() else []
+    n = int(args[1]) if len(args) > 1 and args[1].isdigit() else \
+        max([0] + [x for x in done if (rdir / f"round-{x}" / "verdict.md").exists()]) + 1
+    mode = feature_mode(st)
+    head = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+    base = st.get("base") or git("merge-base", "HEAD", base_ref(p["MAIN_ROOT"])[0], cwd=wt).stdout.strip()
+    prev = {}
+    try:
+        prev = json.loads((rdir / f"round-{n - 1}" / "round.json").read_text()) if n > 1 else {}
+    except (OSError, ValueError):
+        pass
+    start = prev.get("head") or base
+    rng, full = f"{start}..{head}", f"{base}..{head}"
+    max_rounds = int(st.get("max_rounds") or DEFAULT_ROUNDS[mode])
+
+    numstat = git("diff", "--numstat", rng, cwd=wt).stdout.splitlines()
+    status = dict(reversed(l.split("\t", 1)) for l in git("diff", "--name-status", "--no-renames", rng,
+                                                           cwd=wt).stdout.splitlines() if "\t" in l)
+    files, add, dele, rows = [], 0, 0, []
+    for l in numstat:
+        a, d, f = (l.split("\t", 2) + ["", "", ""])[:3]
+        files.append(f)
+        gen = bool(GENERATED_RE.search(f))
+        if not gen:
+            add += int(a) if a.isdigit() else 0
+            dele += int(d) if d.isdigit() else 0
+        rows.append(f"| {status.get(f, 'M')} | `{f}` | +{a} −{d}{' (generated)' if gen else ''} |")
+    patch = git("diff", rng, cwd=wt).stdout
+    added = [l[1:] for l in patch.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    tier = size_tier(add + dele, len([f for f in files if not GENERATED_RE.search(f)]))
+    trig = diff_triggers(files, added)
+    new_files = any(status.get(f) == "A" and not re.search(r"(_test\.|\.test\.|\.spec\.|/tests?/)", f)
+                    for f in files if not GENERATED_RE.search(f))
+    rescope = previous_rescope(fdir, n) if mode == "full" else None
+    reviewers = select_reviewers(mode, n, tier, trig, new_files, rescope, n >= max_rounds - 1)
+    if "infra" in [r for r, _ in reviewers] and any(IAM_LINES_RE.search(l) for l in added):
+        trig.setdefault("infra_opus", ["IAM, policies, network rules or secrets changed"])
+
+    out_dir = rdir / f"round-{n}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "diff.patch").write_text(patch)
+    commits = git("log", "--format=- %h %s", rng, cwd=wt).stdout.strip()
+    brain = Path(p["BRAIN"])
+    brain_files = [str(brain / f) for f in ("project.md", "architecture.md", "conventions.md", "abstractions.md",
+                                            "learnings.md") if (brain / f).exists()]
+    if (brain / "decisions").is_dir() and any((brain / "decisions").iterdir()):
+        brain_files.append(str(brain / "decisions") + "/")
+    lessons = review_learnings(brain / "learnings.md") + \
+        review_learnings(Path(p["GLOBAL"]) / "learnings.md", stacks=project_stacks(brain))
+    rel = related_code(wt, [f for f in files if status.get(f) != "D"])
+    ctx = [f"# Review context: round {n} ({mode} mode)", "",
+           "Built once per round by `factory.py review-round` and shared by every reviewer. Start here: read",
+           "`diff.patch` instead of re-running `git diff`, and explore beyond these files only as far as a",
+           "finding needs.", "",
+           f"- Worktree: `{wt}`",
+           f"- Diff range for this round: `{rng}`" + (f" (fixes since round {n - 1})" if n > 1 else ""),
+           f"- Full feature range: `{full}`",
+           f"- Diff: `{out_dir / 'diff.patch'}` · {len(files)} files, +{add} −{dele} (excluding generated) · {tier}",
+           f"- Checks: `{out_dir / 'checks.md'}`",
+           f"- Round {n} of at most {max_rounds}", "",
+           "## Commits in range", "", commits or "(none)", "",
+           "## Changed files", "", "| status | file | lines |", "|---|---|---|", *rows, "",
+           "## Related code (references a changed file's name; not in the diff)", "",
+           *([f"- `{h}` (mentions `{s}`)" for h, s in rel] or ["(none found)"]), "",
+           "## Brain", "", *[f"- `{b}`" for b in brain_files], "",
+           "## Learnings that apply to review", "", *(lessons or ["(none)"]), "",
+           "## Risk triggers", "",
+           *([f"- {k}: " + "; ".join(v) for k, v in trig.items()] or ["(none)"]), ""]
+    (out_dir / "context.md").write_text("\n".join(ctx))
+    res = {"round": n, "mode": mode, "max_rounds": max_rounds, "last_round": n >= max_rounds,
+           "worktree": wt, "range": rng, "full_range": full, "head": head,
+           "stats": {"files": len(files), "added": add, "deleted": dele, "tier": tier},
+           "triggers": trig,
+           "reviewers": [{"name": r, "agent": REVIEWER_AGENTS[r], "why": why,
+                          **({"model": "opus"} if r == "infra" and "infra_opus" in trig else {})}
+                         for r, why in reviewers],
+           "context": str(out_dir / "context.md"), "diff": str(out_dir / "diff.patch")}
+    (out_dir / "round.json").write_text(json.dumps(res, indent=2))
+    print(json.dumps(res, indent=2))
+
+
 # ---------------------------------------------------------------- snapshot
 
 SEV_RE = re.compile(r"^###\s+\S+?-\d+\s*\[(blocking|major|minor)\]\s*(.*)$", re.M)
@@ -1188,7 +1442,7 @@ def parse_rounds(fdir):
         n = int(re.sub(r"\D", "", d.name) or 0)
         reviewers = []
         for f in sorted(d.glob("*.md")):
-            if f.name in ("verdict.md", "checks.md"):
+            if f.name in ("verdict.md", "checks.md", "context.md"):
                 continue
             text = f.read_text(errors="replace")
             counts = {"blocking": 0, "major": 0, "minor": 0}
@@ -2548,7 +2802,7 @@ def compute_status(fdir):
         want = r.get("reviewers") or []
         want = json.loads(want) if isinstance(want, str) else want
         rdir = fdir / "review" / f"round-{n}"
-        have = sorted(f.stem for f in rdir.glob("*.md") if f.stem not in ("checks", "verdict"))
+        have = sorted(f.stem for f in rdir.glob("*.md") if f.stem not in ("checks", "verdict", "context"))
         missing = [w for w in want if REVIEWER_ALIASES.get(w, w) not in have]
         verdict = (rdir / "verdict.md").exists()
         ap_running = any(re.match(rf"review r{n}:\s*approver", a["role"] or "", re.I) for a in running)
@@ -2607,7 +2861,7 @@ def main():
         sys.exit(__doc__)
     cmd, args = sys.argv[1], sys.argv[2:]
     fn = {"paths": cmd_paths, "preflight": cmd_preflight, "worktree": cmd_worktree,
-          "sync": cmd_sync, "event": cmd_event, "session": cmd_session, "local": cmd_local, "mode": cmd_mode,
+          "sync": cmd_sync, "event": cmd_event, "session": cmd_session, "local": cmd_local, "mode": cmd_mode, "review-round": cmd_review_round,
           "brain": cmd_brain,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
           "transcript": cmd_transcript, "render-md": cmd_render_md, "herdr": cmd_herdr,
