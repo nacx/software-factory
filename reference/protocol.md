@@ -7,7 +7,9 @@ Every factory skill and agent follows these rules. Read this file before startin
 
 `python3 $F paths` prints `BRAIN`, `GLOBAL`, `MAIN_ROOT`, `WORKTREE_ROOT`, `IN_WORKTREE`, `REPO`.
 A feature lives in `FEATURE=$BRAIN/features/<slug>/`. The brain always lives in the **main checkout**
-(git-excluded) and is shared by every worktree; `factory.py` finds it from any worktree.
+(git-excluded) and is shared by every worktree; `factory.py` finds it from any worktree. It is a worktree
+of the orphan `factory` branch (set up by `python3 $F brain init` during onboarding), which is how the
+team shares it without committing it to the code branches.
 
 | Phases | Code is read/written in |
 |--------|-------------------------|

@@ -8,6 +8,9 @@
   event <slug> <type> [k=v ...]        append an event to the feature's events.jsonl
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
   local <slug> key=value ...           record machine-local feature state in state.local.md (worktree=<path>)
+  brain status [--no-fetch]            how the brain is stored (none|plain|worktree) and shared (branch, ahead/behind)
+  brain init [--replace-local]         make the brain a worktree of the shared `factory` branch: join it, create
+                                       it, or migrate a private brain onto it (exit 3: needs a decision)
   brain gitignore                      write the brain's .gitignore (machine-local files never shared)
   feature-for-cwd                      print the slug whose worktree is the current worktree
   hook                                 Claude Code hook entrypoint (JSON on stdin)
@@ -112,12 +115,264 @@ def ensure_brain_gitignore(brain):
     return True
 
 
+def brain_branch(main):
+    """The branch that holds the shared brain: `git config factory.brainBranch`, else `factory`."""
+    return git("config", "--get", "factory.brainBranch", cwd=main).stdout.strip() or "factory"
+
+
+def has_origin(cwd):
+    return git("remote", "get-url", "origin", cwd=cwd).returncode == 0
+
+
+def fetch_brain(main, br):
+    """Fetches origin/<br>. Returns (online, remote_exists); offline falls back to the last fetch."""
+    if not has_origin(main):
+        return False, False
+    r = git("fetch", "--quiet", "origin", f"+refs/heads/{br}:refs/remotes/origin/{br}", cwd=main)
+    if r.returncode == 0:
+        return True, True
+    if "couldn't find remote ref" in r.stderr.lower():
+        git("update-ref", "-d", f"refs/remotes/origin/{br}", cwd=main)  # deleted upstream
+        return True, False
+    return False, ref_exists(main, f"refs/remotes/origin/{br}")
+
+
+def ref_exists(cwd, ref):
+    return git("rev-parse", "--verify", "--quiet", ref, cwd=cwd).returncode == 0
+
+
+def brain_mode(brain, br):
+    """none | plain (a private directory) | worktree (on the brain branch) | other (a worktree on
+    another branch, or a git repo of its own)."""
+    brain = Path(brain)
+    if not brain.exists():
+        return "none"
+    if not (brain / ".git").exists():
+        return "plain"
+    top = git("rev-parse", "--show-toplevel", cwd=brain).stdout.strip()
+    cur = git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=brain).stdout.strip()
+    if top and os.path.realpath(top) == os.path.realpath(brain) and cur == br:
+        return "worktree"
+    return "other"
+
+
+def ensure_excluded(p):
+    """`.factory/` stays out of the main checkout: the brain is never committed to the code branches."""
+    f = Path(p["EXCLUDE_FILE"])
+    text = f.read_text() if f.exists() else ""
+    if ".factory/" not in {l.strip() for l in text.splitlines()}:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text + ("" if not text or text.endswith("\n") else "\n") + ".factory/\n")
+        return True
+    return False
+
+
+def brain_info(p, fetch=True):
+    main, brain = p["MAIN_ROOT"], p["BRAIN"]
+    br = brain_branch(main)
+    online, remote = fetch_brain(main, br) if fetch else (None, ref_exists(main, f"refs/remotes/origin/{br}"))
+    mode = brain_mode(brain, br)
+    out = {"brain": brain, "branch": br, "mode": mode, "origin": has_origin(main), "online": online,
+           "remote_branch": remote, "local_branch": ref_exists(main, f"refs/heads/{br}"),
+           "empty_repo": not ref_exists(main, "HEAD"),
+           "project_md": (Path(brain) / "project.md").exists()}
+    if mode == "worktree":
+        dirty = [l for l in git("status", "--porcelain", cwd=brain).stdout.splitlines() if l.strip()]
+        out["dirty"] = len(dirty)
+        if remote:
+            r = git("rev-list", "--left-right", "--count", f"HEAD...origin/{br}", cwd=brain)
+            out["ahead"], out["behind"] = (int(x) for x in r.stdout.split()) if r.returncode == 0 else (0, 0)
+        else:
+            out["ahead"] = int(git("rev-list", "--count", "HEAD", cwd=brain).stdout.strip() or 0)
+            out["behind"] = 0
+        out["unpushed"] = out["ahead"]
+    return out
+
+
+def strip_legacy_worktrees(brain):
+    """A private brain kept the worktree path in state.md: move it to state.local.md."""
+    moved = []
+    for sf in Path(brain, "features").glob("*/state.md"):
+        text = sf.read_text()
+        m = re.search(r"^worktree:[ \t]*(.*)\n", text, re.M)
+        if not m:
+            continue
+        if m.group(1).split(" #")[0].strip():
+            write_local_state(sf.parent, worktree=m.group(1).split(" #")[0].strip())
+        sf.write_text(text[:m.start()] + text[m.end():])
+        moved.append(sf.parent.name)
+    return moved
+
+
+def brain_commit(brain, message):
+    """Commits the brain's changes. Stages everything except machine-local files, which are unstaged
+    even if the .gitignore was edited or removed. Returns the commit sha, or None if nothing changed."""
+    ensure_brain_gitignore(brain)
+    git("add", "-A", ".", cwd=brain)
+    staged = git("diff", "--cached", "--name-only", cwd=brain).stdout.split("\n")
+    local = [f for f in staged if f and is_local_file(f)]
+    if local:
+        git("rm", "--cached", "--quiet", "--ignore-unmatch", "--", *local, cwd=brain)
+        git("reset", "--quiet", "--", *local, cwd=brain)
+    if git("diff", "--cached", "--quiet", cwd=brain).returncode == 0:
+        return None
+    r = git("commit", "--quiet", "--no-verify", "-m", message, cwd=brain)
+    if r.returncode != 0:
+        raise SystemExit(f"error: git commit in the brain: {r.stderr.strip() or r.stdout.strip()}")
+    return git("rev-parse", "--short", "HEAD", cwd=brain).stdout.strip()
+
+
+def is_local_file(path):
+    from fnmatch import fnmatch
+    for pat in LOCAL_PATTERNS:
+        if pat.endswith("/"):
+            d = pat.rstrip("/")
+            parts = path.split("/")
+            if any(fnmatch("/".join(parts[:i]), d) for i in range(1, len(parts))):
+                return True
+        elif fnmatch(path, pat) or ("/" not in pat and fnmatch(path.rsplit("/", 1)[-1], pat)):
+            return True
+    return False
+
+
+PUSH_REJECTED = ("permission", "denied", "403", "protected branch", "not allowed", "gh006", "gh013",
+                 "pre-receive hook declined", "unauthorized", "authentication failed")
+PUSH_OFFLINE = ("could not resolve", "unable to access", "timed out", "could not read from remote",
+                "connection refused", "network is unreachable", "operation timed out")
+
+
+def classify_push(stderr):
+    e = stderr.lower()
+    if "non-fast-forward" in e or "fetch first" in e:
+        return "behind"
+    if any(x in e for x in PUSH_REJECTED):
+        return "rejected"
+    if any(x in e for x in PUSH_OFFLINE):
+        return "offline"
+    return "error"
+
+
+def brain_push(p, brain, br):
+    """One push attempt of the brain branch. {"push": ok | no_remote | behind | rejected | offline | error}."""
+    if not has_origin(p["MAIN_ROOT"]):
+        return {"push": "no_remote"}
+    r = git("push", "--quiet", "-u", "origin", f"HEAD:refs/heads/{br}", cwd=brain)
+    if r.returncode == 0:
+        return {"push": "ok"}
+    return {"push": classify_push(r.stderr), "push_error": r.stderr.strip()[-500:]}
+
+
+def create_orphan_branch(main, br):
+    """The brain branch starts as a root commit with an empty tree (plumbing: works with any git
+    version, and in a repository with no commits yet)."""
+    tree = git("hash-object", "-t", "tree", "/dev/null", cwd=main).stdout.strip()
+    r = git("commit-tree", "-m", "factory: brain branch", tree, cwd=main)
+    if r.returncode != 0:
+        raise SystemExit(f"error: git commit-tree: {r.stderr.strip()}")
+    git("branch", br, r.stdout.strip(), cwd=main, check=True)
+
+
+def add_brain_worktree(main, brain, br):
+    r = git("worktree", "add", "--quiet", brain, br, cwd=main)
+    if r.returncode != 0:
+        raise SystemExit(f"error: git worktree add {brain} {br}: {r.stderr.strip()}")
+
+
+def brain_init(p, replace_local=False):
+    """Sets up BRAIN as a worktree of the shared brain branch. Actions:
+      joined     the branch exists (on origin or locally): check it out at BRAIN
+      created    no branch yet: create it (orphan) with the .gitignore, commit and push
+      migrated   BRAIN was a private directory and no branch exists: move its content onto a new branch
+      replaced   BRAIN was private but the team already shares one (--replace-local): back the private
+                 one up, join the shared one, bring back its machine-local files and its own features
+      ready      already set up
+    Exit 3 with needs_decision when a private brain meets an existing shared branch."""
+    main, brain = p["MAIN_ROOT"], Path(p["BRAIN"])
+    info = brain_info(p)
+    br, mode = info["branch"], info["mode"]
+    out = {"branch": br, "brain": str(brain), "excluded_now": ensure_excluded(p)}
+    if mode == "worktree":
+        out["action"] = "ready"
+        return out, info
+    if mode == "other":
+        out.update(action="error", error=f"{brain} is a git checkout but not on the '{br}' branch: fix it by hand")
+        return out, info
+    exists = info["remote_branch"] or info["local_branch"]
+    if exists and not info["local_branch"]:
+        git("branch", "--track", br, f"origin/{br}", cwd=main, check=True)
+    if mode == "plain" and exists and not replace_local:
+        feats = sorted(d.name for d in (brain / "features").glob("*") if d.is_dir()) \
+            if (brain / "features").is_dir() else []
+        out.update(action="needs_decision", reason="private brain here, and the team already shares one",
+                   local_features=feats)
+        return out, info
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = None
+    if mode == "plain":
+        backup = brain.with_name(f".factory.{'migrating' if not exists else 'private-backup'}-{ts}")
+        brain.rename(backup)
+        out["backup"] = str(backup)
+    if not exists:
+        create_orphan_branch(main, br)
+    add_brain_worktree(main, str(brain), br)
+    if backup and not exists:  # migrate: everything moves onto the new branch
+        shutil.copytree(backup, brain, dirs_exist_ok=True)
+        missing = [str(f.relative_to(backup)) for f in backup.rglob("*")
+                   if f.is_file() and not (brain / f.relative_to(backup)).is_file()]
+        if missing:
+            out.update(action="error", error="copy incomplete; the private brain is kept", missing=missing[:20])
+            return out, info
+        out["legacy_worktrees_moved"] = strip_legacy_worktrees(brain)
+    elif backup:  # replace: keep the shared brain; bring back local files and features it doesn't have
+        shared = {d.name for d in (brain / "features").glob("*") if d.is_dir()}
+        imported, local_files = [], 0
+        for f in backup.rglob("*"):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(backup)
+            parts = rel.parts
+            own = len(parts) > 2 and parts[0] == "features" and parts[1] not in shared
+            if own or is_local_file(rel.as_posix()):
+                (brain / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, brain / rel)
+                local_files += not own
+                if own and parts[1] not in imported:
+                    imported.append(parts[1])
+        out["imported_features"] = imported
+        out["local_files_restored"] = local_files
+        out["legacy_worktrees_moved"] = strip_legacy_worktrees(brain)
+        out["note"] = (f"the private brain is kept at {backup}: compare its project.md, architecture.md, "
+                       "conventions.md, abstractions.md, learnings.md and decisions/ with the shared ones, "
+                       "then delete it")
+    out["gitignore_changed"] = ensure_brain_gitignore(brain)
+    msg = {True: "factory: import private brain", False: "factory: initialize brain"}[bool(backup)]
+    if not exists or backup or out["gitignore_changed"]:
+        out["commit"] = brain_commit(brain, msg)
+    if backup and not exists:
+        shutil.rmtree(backup)  # verified complete above, and committed
+        out.pop("backup")
+    out["action"] = "joined" if exists and not backup else "replaced" if exists else \
+        "migrated" if backup else "created"
+    if out.get("commit") or not info["remote_branch"]:
+        out.update(brain_push(p, str(brain), br))
+    return out, info
+
+
 def cmd_brain(args):
     sub = args[0] if args else "status"
     p = need_paths()
     if sub == "gitignore":
         print(json.dumps({"gitignore": str(Path(p["BRAIN"]) / ".gitignore"),
                           "changed": ensure_brain_gitignore(p["BRAIN"])}))
+    elif sub == "status":
+        print(json.dumps(brain_info(p, fetch="--no-fetch" not in args), indent=2))
+    elif sub == "init":
+        out, info = brain_init(p, replace_local="--replace-local" in args)
+        out["project_md"] = (Path(p["BRAIN"]) / "project.md").exists()
+        out["empty_repo"] = info["empty_repo"]
+        out["origin"], out["online"] = info["origin"], info["online"]
+        print(json.dumps(out, indent=2))
+        sys.exit(3 if out["action"] in ("needs_decision", "error") else 0)
     else:
         sys.exit(f"unknown brain subcommand {sub}")
 
@@ -152,6 +407,10 @@ def cmd_preflight(args):
     p = need_paths()
     main = p["MAIN_ROOT"]
     out = {"main_root": main, "problems": []}
+    if not ref_exists(main, "HEAD"):  # nothing to analyze yet: onboarding bootstraps the brain
+        out.update(empty_repo=True, ok=True)
+        print(json.dumps(out, indent=2))
+        sys.exit(0)
     has_origin = git("remote", "get-url", "origin", cwd=main).returncode == 0
     out["fetched"] = has_origin and git("fetch", "--quiet", "origin", cwd=main).returncode == 0
     if has_origin and not out["fetched"]:

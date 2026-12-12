@@ -1,6 +1,6 @@
 ---
 name: onboard
-description: Build or refresh the software factory's project brain (.factory/) by analyzing the codebase's architecture, conventions, reusable abstractions and toolchain, then confirming with the user. Use when starting to use the factory on a project, when the brain is missing, or when asked to refresh/re-learn the architecture.
+description: Set up the team's shared project brain (.factory/, a worktree of the `factory` branch; joins it when a teammate already shares one), then build or refresh it by analyzing the codebase's architecture, conventions, reusable abstractions and toolchain, then confirming with the user. Use when starting to use the factory on a project (even an empty repository), when the brain is missing, or when asked to refresh/re-learn the architecture.
 argument-hint: "[refresh] [focus area]"
 ---
 
@@ -13,27 +13,73 @@ determines quality everywhere downstream. **Every claim must be backed by eviden
 
 ## 0. Resolve paths
 
-Run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/factory.py paths` and keep `BRAIN`, `GLOBAL`,
-`MAIN_ROOT`, `EXCLUDE_FILE`. Analyze the code at `MAIN_ROOT`, never in a worktree: the brain describes
-the default branch.
+`F=${CLAUDE_PLUGIN_ROOT}/scripts/factory.py`. Run `python3 $F paths` and keep `BRAIN`, `GLOBAL`,
+`MAIN_ROOT`. Analyze the code at `MAIN_ROOT`, never in a worktree: the brain describes the default branch.
 
-**Preflight**: run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/factory.py preflight` and handle the result as
-`${CLAUDE_PLUGIN_ROOT}/reference/protocol.md` → Preflight describes (offer a fast-forward when only behind;
-otherwise ask the user to fix it or explicitly proceed). The brain must describe the up-to-date default
-branch, not a feature branch or local edits.
+## 1. Set up the shared brain
 
-- If `BRAIN/project.md` exists → **refresh mode**: read the existing brain first, then only
-  report and apply *differences*. Never drop human-confirmed content (marked `<!-- confirmed -->`)
-  without asking.
+The brain is shared with the team on its own orphan branch (`factory`, or `git config
+factory.brainBranch`), checked out as a worktree at `BRAIN` and excluded from the main checkout, so it
+never appears in the code branches. Onboarding is the first step on every project, even an empty one.
+
+Run `python3 $F brain init` and act on `action`:
+
+| `action` | Meaning | Next |
+|----------|---------|------|
+| `joined` | a teammate already shares a brain: it is now checked out at `BRAIN` | if `project_md` is true, tell the user they joined the team's brain and **stop here**, unless they asked for `refresh` or `project.md`'s onboarding commit is more than ~50 commits behind `origin/<default>` (then offer a refresh). Otherwise continue in fresh mode |
+| `ready` | already set up | continue (refresh mode if `project.md` exists) |
+| `created` | no brain yet: the branch was created with the `.gitignore` | continue in fresh mode (or bootstrap mode, below) |
+| `migrated` | a private `.factory/` was moved onto the new branch (worktree paths moved to `state.local.md`) | tell the user it is now shared; continue in refresh mode |
+| `needs_decision` (exit 3) | a private `.factory/` exists here and the team already shares one | ask (below) |
+| `error` (exit 3) | show `error` and stop | |
+
+For `needs_decision`, ask with `AskUserQuestion`:
+- **Join the team's brain (Recommended)**: `python3 $F brain init --replace-local`. The private brain is
+  kept as a backup, its features that the shared brain doesn't have (`local_features`) are imported and
+  pushed, and its machine-local files are restored. Then compare the backup's `project.md`,
+  `architecture.md`, `conventions.md`, `abstractions.md`, `learnings.md` and `decisions/` with the shared
+  ones, propose what is worth merging (in batches, as in the learn phase), apply what the user approves,
+  and tell them the backup path to delete.
+- **Keep my private brain**: change nothing; the brain stays local and is never synced.
+
+`push` in the output says whether the branch reached `origin`: `ok`; `no_remote` (it is pushed once
+`origin` exists); `offline` (pushed at the next sync); `rejected` (permissions or branch rules: show
+`push_error`, and tell the user the brain stays local until someone with access pushes the `factory`
+branch). Never let a push failure stop onboarding.
+
+The first time the branch is created, check two things and tell the user if they apply: CI workflows
+that run on pushes to every branch (`on: push` without `branches:`) will run on `factory` (suggest
+`branches-ignore: [factory]`), and repository rules that cover all branches may block pushes to it.
+
+Then:
+1. If `GLOBAL/` is missing create it, and if `GLOBAL/learnings.md` doesn't exist, copy
+   `templates/global-learnings.md` from this skill's directory.
+2. Create `BRAIN/{decisions,features}` if missing.
+3. **Preflight** (not in bootstrap mode): run `python3 $F preflight` and handle the result as
+   `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md` → Preflight describes (offer a fast-forward when only
+   behind; otherwise ask the user to fix it or explicitly proceed). The brain must describe the up-to-date
+   default branch, not a feature branch or local edits.
+
+Modes:
+- `BRAIN/project.md` exists → **refresh mode**: read the existing brain first, then only report and
+  apply *differences*. Never drop human-confirmed content (marked `<!-- confirmed -->`) without asking.
+- `empty_repo` is true, or the repository has no source code yet → **bootstrap mode** (below).
 - Otherwise → **fresh mode**.
 
-## 1. Make the brain private and create the layout
+### Bootstrap mode (empty or new repository)
 
-1. If `EXCLUDE_FILE` doesn't already contain a line `.factory/`, append it. Do **not** touch `.gitignore`.
-2. Create `BRAIN/{decisions,features}` and `GLOBAL/` if missing.
-   Run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/factory.py brain gitignore`: it writes `BRAIN/.gitignore`, which
-   keeps machine-local files (sessions, events, `*.local.md`) out of the brain if it is ever shared.
-3. If `GLOBAL/learnings.md` doesn't exist, copy `templates/global-learnings.md` from this skill's directory.
+There is no code to analyze, so the brain records **intent** and is refreshed once code exists.
+Skip §2–§4. Interview the user (`AskUserQuestion`, batches of up to 4, recommending answers): what the
+system does, the stacks and their versions, the intended layout and layers with their dependency rules,
+the toolchain (build, lint, format, test commands and CI), conventions to adopt (error handling,
+logging, testing style, API style), and the quality bars. Read the stack packs in
+`${CLAUDE_PLUGIN_ROOT}/stacks/` for the questions worth asking. Then write the brain as in §6, marking
+every rule `<!-- intended -->` instead of citing evidence, and `project.md` → `Onboarded: bootstrap
+(no code yet)`. In §7, suggest `/factory:onboard refresh` after the first features land.
+
+If the repository has **no commits** at all, feature worktrees have nothing to branch from: ask the user
+whether to create an initial commit on the default branch (`git commit --allow-empty -m "Initial
+commit"`, pushed if `origin` exists). Never create it without asking.
 
 ## 2. Detect stacks and toolchain
 

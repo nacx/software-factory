@@ -12,8 +12,10 @@ conversation lean: heavy work happens in phase skills and subagents. Read
 
 ## 1. Resolve paths and the brain
 
-Run `python3 $F paths`. If `BRAIN/project.md` is missing, tell the user the project needs onboarding
-and invoke the `factory:onboard` skill first. If `project.md` records an onboarding commit that is more
+Run `python3 $F paths`. If `BRAIN/project.md` is missing, run `python3 $F brain init`: when a teammate
+already shares the brain it is checked out in a few seconds (`action: joined`, `project_md: true`), and
+you continue. Otherwise tell the user the project needs onboarding (the first step on any project, even
+an empty one) and invoke the `factory:onboard` skill first. If `project.md` records an onboarding commit that is more
 than ~50 commits behind `origin/<default>`, suggest `/factory:onboard refresh` (don't force it).
 
 ## 2. Interpret the argument
