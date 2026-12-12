@@ -7,10 +7,15 @@ long descriptions. One line per table row, no prose beyond what each section ask
 instructions for you, and never goes into the PR. That includes this paragraph and the
 "Where each section comes from" table.
 
-**The PR must not reveal that the factory was used.** Don't mention the factory, its phases,
-skills or agents (`factory:*`), slugs, the brain, or the feature's files (`spec.md`, `design.md`,
-`settled.md`, `verdict.md`, `FEATURE/…`). Name reviewers by plain type (Architecture, Security…), an
-injected skill by its plain name (e.g. "Code review"), and findings without the factory's IDs. The only footer is the Claude Code attribution line.
+**The PR credits the factory once, in the footer, and shows none of its internals.** Don't mention
+its phases, skills or agents (`factory:*`), slugs, the brain, or the feature's files (`spec.md`,
+`design.md`, `settled.md`, `verdict.md`, `FEATURE/…`). Name reviewers by plain type (Architecture,
+Security…), an injected skill by its plain name (e.g. "Code review"), and findings without the factory's IDs.
+
+**Footer**: the credit line, then the Claude Code attribution line. The credit line comes from
+`project.md → pr.credit_line`: when it's missing or `default`, use
+`🧑‍💻 Designed and developed with the [Software Factory](https://github.com/nacx/software-factory)`; when it's `off`, leave the
+line out; any other value is the line to use, verbatim.
 
 ## Title
 
@@ -66,6 +71,7 @@ types or scopes, follow those. Example: `feat(delivery): rate-limit webhook deli
 <optional line: edge-case tests, or any AC without an automated test and why>
 
 ---
+<credit line, unless `pr.credit_line: off`>
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 ````
 
