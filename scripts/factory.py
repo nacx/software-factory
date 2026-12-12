@@ -1606,9 +1606,82 @@ def is_side(a):
     return typ in SIDE_TYPES and (a.get("ctx") or {}).get("phase") not in ("spec", "design", "plan")
 
 
+def merge_ivs(ivs):
+    """Union of [start, end] intervals (epoch seconds), sorted and non-overlapping."""
+    out = []
+    for s0, e0 in sorted(x for x in ivs if x[1] > x[0]):
+        if out and s0 <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e0)
+        else:
+            out.append([s0, e0])
+    return out
+
+
+def subtract_ivs(a, b):
+    """Merged intervals `a` minus merged intervals `b`."""
+    out = []
+    for s0, e0 in a:
+        cur = s0
+        for bs, be in b:
+            if be <= cur or bs >= e0:
+                continue
+            if bs > cur:
+                out.append([cur, bs])
+            cur = max(cur, be)
+        if cur < e0:
+            out.append([cur, e0])
+    return out
+
+
+def measure_ivs(ivs, lo=None, hi=None):
+    return sum(max(0.0, min(e0, hi if hi is not None else e0) - max(s0, lo if lo is not None else s0))
+               for s0, e0 in ivs)
+
+
+def human_waits(evs, agents, now_iso):
+    """When the feature was waiting on the person, from hook-recorded events: a turn's end until the next
+    prompt, an open question dialog, and a gate waiting for approval (the only source for features
+    recorded before turn tracking). Time when any agent was running is the factory's, not the person's.
+    Returns (merged intervals, gate-only intervals, tracked: whether turns were recorded)."""
+    def ts(x):
+        return datetime.fromisoformat(x).timestamp()
+    now_t = ts(now_iso)
+    waits, gates, asks, gate_open = [], [], {}, {}
+    turn_end, tracked = None, False
+    for e in evs:
+        typ = e["type"]
+        if typ == "turn_end":
+            turn_end, tracked = ts(e["ts"]), True  # the latest turn end before the next prompt counts
+        elif typ == "prompt":
+            tracked = True
+            if turn_end is not None:
+                waits.append((turn_end, ts(e["ts"])))
+            turn_end = None
+        elif typ == "ask":
+            if e.get("status") == "open":
+                asks[e.get("tool_use_id")] = ts(e["ts"])
+            elif e.get("tool_use_id") in asks:
+                waits.append((asks.pop(e.get("tool_use_id")), ts(e["ts"])))
+        elif typ == "gate":
+            ph = e.get("phase")
+            if e.get("status") == "waiting":
+                gate_open.setdefault(ph, ts(e["ts"]))
+            elif ph in gate_open:
+                gates.append((gate_open.pop(ph), ts(e["ts"])))
+    # Still waiting now.
+    waits += [(s0, now_t) for s0 in [turn_end] + list(asks.values()) if s0 is not None]
+    gates += [(s0, now_t) for s0 in gate_open.values()]
+    busy = merge_ivs((ts(a["started"] or a["ended"]), ts(a["ended"]) if a.get("ended") else now_t)
+                     for a in agents if a.get("started") or a.get("ended"))
+    human = subtract_ivs(merge_ivs(waits + gates), busy)
+    return human, subtract_ivs(merge_ivs(gates), busy), tracked
+
+
 def phase_times(evs, agents, phase, now_iso):
     """Wall time per phase (first start → last done, or now while active), the time agents of the
-    phase were running (union of their intervals), and time spent waiting on the human at gates."""
+    phase were running (union of their intervals), the person's time (waiting on them: between turns,
+    in question dialogs, at gates; `gates` is the approvals part) and active_time (wall − person).
+    `active` says whether the phase is the current one."""
     def ts(x):
         return datetime.fromisoformat(x).timestamp()
     out, starts, ends = {}, {}, {}
@@ -1621,6 +1694,7 @@ def phase_times(evs, agents, phase, now_iso):
     first = evs[0]["ts"] if evs else None
     if first and "spec" not in starts and phase in PHASES:
         starts["spec"] = first
+    human, gates, tracked = human_waits(evs, agents, now_iso)
     for i, ph in enumerate(PHASES):
         a = starts.get(ph)
         if not a:
@@ -1630,33 +1704,19 @@ def phase_times(evs, agents, phase, now_iso):
             b = now_iso if ph == phase else None
         if not b:
             continue
-        ivs = sorted((ts(x["started"] or x["ended"]), ts(x["ended"] or now_iso)) for x in agents
-                     if (x.get("ctx") or {}).get("phase") == ph and (x["started"] or x["ended"]))
-        busy, cur = 0.0, None
-        for s0, e0 in ivs:
-            if cur and s0 <= cur[1]:
-                cur[1] = max(cur[1], e0)
-            else:
-                if cur:
-                    busy += cur[1] - cur[0]
-                cur = [s0, e0]
-        if cur:
-            busy += cur[1] - cur[0]
-        wait, w0 = 0.0, None
-        for e in evs:
-            if e["type"] == "gate" and e.get("phase") == ph:
-                if e.get("status") == "waiting":
-                    w0 = ts(e["ts"])
-                elif w0 is not None:
-                    wait += ts(e["ts"]) - w0
-                    w0 = None
-        if w0 is not None and ph == phase:
-            wait += ts(now_iso) - w0
-        out[ph] = {"start": a, "end": b, "wall": int(ts(b) - ts(a)), "agents": int(busy), "human": int(wait),
+        busy = measure_ivs(merge_ivs((ts(x["started"] or x["ended"]), ts(x["ended"] or now_iso)) for x in agents
+                                     if (x.get("ctx") or {}).get("phase") == ph and (x["started"] or x["ended"])))
+        wall = int(ts(b) - ts(a))
+        yours = int(measure_ivs(human, ts(a), ts(b)))
+        out[ph] = {"start": a, "end": b, "wall": wall, "agents": int(busy), "human": yours,
+                   "gates": int(measure_ivs(gates, ts(a), ts(b))), "active_time": max(0, wall - yours),
                    "active": not ends.get(ph) and ph == phase}
     end = ends.get("learn") if phase == "done" else now_iso
     total = int(ts(end) - ts(first)) if first and end else 0
-    return {"total": total, "start": first, "end": end, "phases": out}
+    yours = int(measure_ivs(human, ts(first), ts(end))) if first and end else 0
+    return {"total": total, "human": yours, "active_time": max(0, total - yours),
+            "gates": int(measure_ivs(gates, ts(first), ts(end))) if first and end else 0,
+            "tracked": tracked, "start": first, "end": end, "phases": out}
 
 
 # ---------------------------------------------------------------- graph
