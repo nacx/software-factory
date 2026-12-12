@@ -5,6 +5,7 @@
   herdr-app do tab.new '{"mod":"factory-dashboard","name":"factory demo","props":{"feature":"<feature dir>","plugin":"<plugin root>"}}'
 """
 import json
+import random
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -233,15 +234,39 @@ w("review/round-2/verdict.md", "# Round 2 verdict: FIX\n## Fix brief\n### FX-1 (
 w("review/round-3/practices-reviewer.md", "## Reviewer: practices\n## Findings\nNo findings\n")
 w("agents/demo-report.md", "## Reviewer: security\n## Scope checked\nFile writes and token handling.\n## Findings\nNo findings\n")
 
-# a fake transcript
-tr = F / "agents/demo-transcript.jsonl"
-tr.write_text("\n".join(json.dumps(x) for x in [
+# Fake transcripts: the same short conversation, then assistant turns carrying token usage spread over
+# the agent's run, so the Run, Agents and Cost views have numbers to show.
+CONVO = [
     {"type": "user", "message": {"role": "user", "content": "Review the diff 4f2a9c1..HEAD in the worktree for security."}},
     {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Mapping trust boundaries first."},
         {"type": "tool_use", "name": "Grep", "input": {"pattern": "WriteFile", "path": "cmd/cli"}}]}},
     {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "cmd/cli/gitops/connect.go:142: os.WriteFile(path, tok, 0o600)"}]}},
     {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "## Reviewer: security\nNo findings"}]}},
-]) + "\n")
+]
+MODELS = {"Explore": "claude-haiku-5-5", "factory:implementer": "claude-opus-5-5", "factory:test-writer": "claude-opus-5-5",
+          "factory:approver": "claude-opus-5-5", "conductor": "claude-opus-5-5",
+          # D19: judgment-heavy reviewers run on Opus; the rest fall through to Sonnet.
+          "factory:architecture-reviewer": "claude-opus-5-5", "factory:security-reviewer": "claude-opus-5-5",
+          "factory:api-reviewer": "claude-opus-5-5", "factory:practices-reviewer": "claude-opus-5-5"}
+rng = random.Random(7)
+
+
+def fake_transcript(path, start, end, kind, ctx0, turns_per_min):
+    model = MODELS.get(kind, "claude-sonnet-5-5")
+    lines, ctx = [], ctx0
+    for m in range(start, end):
+        for k in range(turns_per_min):
+            ts = (t0 + timedelta(minutes=m, seconds=k * 60 // turns_per_min)).isoformat(timespec="seconds")
+            grow = rng.randint(1500, 6000)
+            u = {"input_tokens": rng.randint(2, 40), "cache_creation_input_tokens": grow,
+                 "cache_read_input_tokens": ctx, "output_tokens": rng.randint(150, 1800)}
+            ctx += grow
+            lines.append({"type": "assistant", "timestamp": ts, "uuid": f"{path.stem}-{m}-{k}",
+                          "message": {"id": f"msg_{path.stem}_{m}_{k}", "role": "assistant", "model": model,
+                                      "content": [{"type": "text", "text": "…"}], "usage": u}})
+    path.write_text("\n".join(json.dumps(x) for x in CONVO + lines) + "\n")
+    return str(path)
+
 
 t0 = datetime.now(timezone.utc) - timedelta(minutes=95)
 evs, n = [], [0]
@@ -255,17 +280,21 @@ def agent(start, end, role, typ, report=True, transcript=True):
     n[0] += 1
     aid = f"a{n[0]}"
     ev(start, "agent_launch", tool_use_id=f"tu{n[0]}", role=role, agent_type=typ)
-    ev(start, "agent_start", agent_id=aid, agent_type=typ)
+    ev(start, "agent_start", agent_id=aid, agent_type=typ, transcript=str(F / f"agents/{aid}.jsonl"))
     ev(start, "agent_link", tool_use_id=f"tu{n[0]}", agent_id=aid)
     if end is not None:
         ev(end, "agent_stop", agent_id=aid, agent_type=typ,
            report=str(F / "agents/demo-report.md") if report else None,
-           transcript=str(tr) if transcript else None)
+           transcript=fake_transcript(F / f"agents/{aid}.jsonl", start, end, typ, rng.randint(18000, 30000), 2)
+           if transcript else None)
+    else:  # still running: usage so far
+        fake_transcript(F / f"agents/{aid}.jsonl", start, 95, typ, rng.randint(18000, 30000), 2)
 
 
 ev(0, "note", text="worktree created")
 ev(0, "handoff", to="worktree")
-ev(0, "session", session_id="demo", terminal=None, source="startup")
+ev(0, "session", session_id="demo", terminal=None, source="startup",
+   transcript=fake_transcript(F / "agents/conductor.jsonl", 0, 95, "conductor", 40000, 1))
 ev(0, "phase", phase="spec", status="start")
 agent(1, 3, "spec: explore touched areas", "Explore")
 ev(8, "gate", phase="spec", status="waiting"); ev(12, "gate", phase="spec", status="approved")
