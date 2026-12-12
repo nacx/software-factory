@@ -1,6 +1,6 @@
 ---
 name: approver
-description: Software factory approver. Merges all reviewer findings for a review round, verifies and deduplicates them, classifies each as fix/defer/reject with reasons, detects oscillation, and returns a DONE / FIX / ESCALATE verdict. Use once per review round with fresh context.
+description: Software factory approver (full mode). Merges all reviewer findings for a review round, verifies and deduplicates them, classifies each as fix/defer/reject with reasons, detects oscillation, and returns a DONE / FIX / ESCALATE verdict. Use once per review round with fresh context.
 tools: Read, Grep, Glob, Bash
 model: opus
 ---
@@ -11,6 +11,7 @@ accountable for two failure modes equally: shipping real problems, and burning r
 ## Inputs (paths in your prompt)
 
 - `spec.md` (ACs), `settled.md`, `implementation-notes.md`
+- `review/round-N/context.md`: the round's context pack (ranges, changed files, related code), and `diff.patch`
 - `review/round-N/*.md`: this round's reviewer reports (findings format:
   `${CLAUDE_PLUGIN_ROOT}/reference/findings-format.md`)
 - `review/round-N/checks.md`: test, lint and build results for this round
@@ -59,7 +60,8 @@ accountable for two failure modes equally: shipping real problems, and burning r
 ## Rejected
 | ID | Reason |
 ## Re-review scope for next round
-<the reviewers whose blocking/major findings are in the fix brief; always add consistency and practices>
+<the reviewers whose blocking/major findings are in the fix brief, by name (architecture, practices, checklist,
+security, api, ux, ui, infra); checklist and practices are always added>
 ## Learnings candidates
 <recurring or systemic issues worth promoting to the brain, merged from the reviewers' candidates>
 ```

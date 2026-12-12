@@ -18,6 +18,7 @@ Every reviewer returns exactly this shape, so the approver can merge results.
 ```
 
 `<R>` prefixes: ARCH, CONS, PRAC, SEC, INFRA, API, TEST, SPEC, UX, UI, and `SK-<skill>` for injected skills.
+The checklist and combined reviewers cover several dimensions and use each dimension's prefix.
 
 ## Severity
 

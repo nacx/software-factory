@@ -1152,6 +1152,20 @@ def file_review_report(fdir, aid, report):
     n, name = int(m.group(1)), m.group(2).lower()
     name = REVIEWER_ALIASES.get(name, name)
     text = report.read_text(errors="replace")
+    rdir = fdir / "review" / f"round-{n}"
+    if name == "combined":
+        # Lean mode: the report, then (now or when continued with the specialists' reports) the verdict.
+        vm = re.search(r"^\s*#\s*Round\s+\d+\s+verdict:", text, re.M)
+        head, verdict = (text[:vm.start()], text[vm.start():].lstrip()) if vm else (text, None)
+        rdir.mkdir(parents=True, exist_ok=True)
+        out = None
+        if re.search(r"^##\s*Reviewer", head, re.M | re.I):
+            out = rdir / "combined.md"
+            out.write_text(head.rstrip() + "\n")
+        if verdict:
+            out = rdir / "verdict.md"
+            out.write_text(verdict if verdict.endswith("\n") else verdict + "\n")
+        return out
     if name == "approver":
         if not re.match(r"\s*#\s*Round\s+\d+\s+verdict:", text):
             return None
@@ -1494,7 +1508,7 @@ def build_agents(evs):
     unclaimed agent_start of the same type, oldest first."""
     ctx = {"phase": "spec", "round": 0, "after_verdict": False}
     launches, links, starts, stops, woke = [], {}, {}, {}, {}
-    for e in evs:
+    for i, e in enumerate(evs):  # woke/stop positions: event order, since timestamps tie within a second
         t = e["type"]
         if t == "phase" and e.get("status") in ("start", "back"):
             ctx = {"phase": e.get("phase") or ctx["phase"], "round": ctx["round"], "after_verdict": False}
@@ -1510,11 +1524,11 @@ def build_agents(evs):
         elif t == "agent_start" and e.get("agent_id"):
             starts.setdefault(e["agent_id"], {"ts": e["ts"], "type": e.get("agent_type"), "ctx": dict(ctx),
                                               "transcript": e.get("transcript")})
-            woke[e["agent_id"]] = woke.get(e["agent_id"], []) + [e["ts"]]
+            woke[e["agent_id"]] = woke.get(e["agent_id"], []) + [i]
         elif t == "agent_resume" and e.get("agent_id"):
-            woke[e["agent_id"]] = woke.get(e["agent_id"], []) + [e["ts"]]
+            woke[e["agent_id"]] = woke.get(e["agent_id"], []) + [i]
         elif t == "agent_stop" and e.get("agent_id"):
-            stops[e["agent_id"]] = {**e, "ctx": dict(ctx)}
+            stops[e["agent_id"]] = {**e, "ctx": dict(ctx), "_i": i}
 
     claimed = {links[l["tool"]] for l in launches if l["tool"] in links}
 
@@ -1522,7 +1536,7 @@ def build_agents(evs):
         # Done after its last stop, unless it was woken again (SendMessage) after that stop.
         if not stop:
             return "running"
-        return "running" if any(ts > stop["ts"] for ts in woke.get(aid, [])) else "done"
+        return "running" if any(i > stop["_i"] for i in woke.get(aid, [])) else "done"
 
     def resumes(aid):
         return sum(1 for e in evs if e["type"] == "agent_resume" and e.get("agent_id") == aid)
@@ -2805,28 +2819,60 @@ def compute_status(fdir):
         have = sorted(f.stem for f in rdir.glob("*.md") if f.stem not in ("checks", "verdict", "context"))
         missing = [w for w in want if REVIEWER_ALIASES.get(w, w) not in have]
         verdict = (rdir / "verdict.md").exists()
-        ap_running = any(re.match(rf"review r{n}:\s*approver", a["role"] or "", re.I) for a in running)
+        lean = out["mode"] == "lean"
+
+        def role_is(a, name):
+            m = REVIEW_ROLE.match(a.get("role") or "")
+            return bool(m) and int(m.group(1)) == n and m.group(2).lower() == name
+        ap_running = any(role_is(a, "approver") for a in running)
         rv_running = [a["role"] for a in running if REVIEW_ROLE.match(a["role"] or "")
                       and int(REVIEW_ROLE.match(a["role"]).group(1)) == n
-                      and REVIEW_ROLE.match(a["role"]).group(2).lower() != "approver"]
+                      and REVIEW_ROLE.match(a["role"]).group(2).lower() not in ("approver", "fix")]
+        comb = ([a for a in agents if role_is(a, "combined")] or [None])[-1]
+        specialists = [w for w in want if w != "combined"]
+        fix_evs = [e for e in evs if e["type"] == "fix" and int(e.get("n") or 0) == n]
         if verdict:
             vt = (rdir / "verdict.md").read_text(errors="replace")
             m = re.search(r"verdict:\s*(DONE|FIX|ESCALATE)", vt)
             d = m.group(1) if m else "?"
-            nxt = {"DONE": "verdict DONE: write review/summary.md, set phase learn and invoke factory:learn now",
-                   "FIX": (f"verdict FIX: send the fix brief to the implementer now: continue the previous "
-                           f"round's fix implementer (last_implementer) with SendMessage if the brief is small, "
-                           f"else launch a new one (`review r{n}: fix`); skip if it already ran"),
-                   "ESCALATE": "verdict ESCALATE: ask the human the approver's questions now"}.get(d, "read verdict.md")
+            fixed = any(e.get("status") == "done" for e in fix_evs) if lean else \
+                any(role_is(a, "fix") and a["status"] == "done" for a in agents)
+            if d == "FIX" and fixed:
+                nxt = f"round {n} fixes are committed: start round {n + 1} now (`review-round {fdir.name}`)"
+            elif d == "FIX" and lean:
+                nxt = (f"verdict FIX (lean): fix every item of the round-{n} brief in this session now "
+                       + ("(already started) " if fix_evs else f"(emit `fix n={n} status=start`) ")
+                       + "— never dismiss one; ask the user about any you think is wrong — then commit "
+                       f"`fix(<slug>): review round {n}` and emit `fix n={n} status=done sha=<sha>`")
+            else:
+                nxt = {"DONE": "verdict DONE: write review/summary.md, set phase learn and invoke factory:learn now",
+                       "FIX": (f"verdict FIX: send the fix brief to the implementer now: continue the previous "
+                               f"round's fix implementer (last_implementer) with SendMessage if the brief is small, "
+                               f"else launch a new one (`review r{n}: fix`)"),
+                       "ESCALATE": "verdict ESCALATE: ask the human the verdict's questions now"}.get(d, "read verdict.md")
         elif ap_running:
             nxt = f"wait: the round-{n} approver is running"
-        elif not missing:
-            nxt = f"LAUNCH THE APPROVER NOW: every round-{n} report is in"
-        elif rv_running:
+        elif lean and comb and comb["status"] == "running" and not missing:
+            nxt = f"wait: the round-{n} combined reviewer is writing the verdict"
+        elif missing and rv_running:
             nxt = "wait: reviewers still running: " + ", ".join(rv_running)
-        else:
-            nxt = ("reviewers finished but reports missing for %s: run `collect`, then launch the approver"
+        elif missing:
+            nxt = ("reviewers finished but reports missing for %s: run `collect`, then continue"
                    % ", ".join(missing))
+        elif not lean:
+            nxt = f"LAUNCH THE APPROVER NOW: every round-{n} report is in"
+        elif not comb or not comb.get("id"):
+            nxt = f"the round-{n} combined reviewer's agent id is unknown: run `collect`, then `status` again"
+        elif comb.get("resumes", 0) >= 2:
+            nxt = (f"the round-{n} combined reviewer still gave no verdict: tell the user and ask whether to "
+                   f"run this round in full mode (`mode {fdir.name} full`)")
+        elif specialists and not comb.get("resumes"):
+            paths = ", ".join(str(rdir / f"{REVIEWER_ALIASES.get(s, s)}.md") for s in specialists)
+            nxt = (f"CONTINUE THE COMBINED REVIEWER NOW: SendMessage to {comb['id']} with the specialists' "
+                   f"reports ({paths}); its reply is the round-{n} verdict")
+        else:
+            nxt = (f"the round-{n} combined reviewer returned no verdict: continue it (SendMessage to "
+                   f"{comb['id']}) asking for the `# Round {n} verdict:` section")
         out["round"] = {"n": n, "expected": want, "reported": have, "missing": missing, "verdict": verdict}
         out["next"] = nxt
     elif running:
@@ -2838,6 +2884,10 @@ def compute_status(fdir):
         todo = [i for i in order if i not in done]
         if "0" in done and not tests:
             out["next"] = "launch the acceptance-test writer now"
+        elif todo and out["mode"] == "lean":
+            out["next"] = (f"implement slice {todo[0]} now, in this session (lean mode): emit `slice id={todo[0]} "
+                           f"status=start`, follow agents/implementer.md, run the slice's checks, commit, emit "
+                           f"`slice ... status=done sha=<sha>`")
         elif todo:
             out["next"] = f"launch slice {todo[0]} now (after verifying the previous one)"
         else:
