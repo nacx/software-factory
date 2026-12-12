@@ -289,7 +289,7 @@ export default class FactoryDashboard extends View {
               : "Full mode: a fresh implementer per slice; reviewers scaled by diff size and risk; the approver gives the verdict; up to " + s.max_rounds + " rounds")
             .child(this.pill(s.mode, s.mode === "lean" ? c.active : c.waiting)))))
         .child(div().text_size(11).text_color(t.dim).truncate()
-          .child(`${st.slug ?? ""} · ${st.size ?? "?"} · branch ${st.branch ?? "—"}${st.worktree ? " · " + st.worktree.replace(/^.*\//, "") : ""}${s.durations?.total ? " · " + secs(s.durations.total) + (st.phase === "done" ? " total" : " so far") : ""}`)))
+          .child(`${st.slug ?? ""} · ${st.size ?? "?"} · branch ${st.branch ?? "—"}${st.worktree ? " · " + st.worktree.replace(/^.*\//, "") : ""}${s.durations?.total ? " · " + secs(s.durations.active_time ?? s.durations.total) + " active of " + secs(s.durations.total) + (st.phase === "done" ? " total" : " so far") : ""}`)))
       .when(Boolean(status), (el) => el.child(div().id("jump").flex_none().px(10).h(26).rounded(6).border(1).border_color(scol)
         .flex().items_center().gap(6).cursor_pointer().hover((x) => x.bg(t.hover))
         .tooltip("Focus the Claude session running this feature")
@@ -334,16 +334,32 @@ export default class FactoryDashboard extends View {
     const d = this.snap.durations;
     if (!d?.total) return null;
     const max = Math.max(1, ...Object.values(d.phases).map((p) => p.wall));
-    const rows = Object.entries(d.phases).map(([id, p]) => h_flex().id(`dur-${id}`).gap(10).items_center()
-      .child(div().w(56).text_size(12).text_color(t.foreground).child(PHASE_LABEL[id]))
-      .child(div().w(64).text_right().text_size(12).font_family("monospace").text_color(p.active ? c.active : t.foreground).child(secs(p.wall)))
-      .child(div().w(220).flex_none().h(8).rounded(4).bg(alpha(t.border, "66"))
-        .child(div().h(8).rounded(4).bg(p.active ? c.active : c.done).w(Math.max(3, Math.round((p.wall / max) * 220)))))
-      .child(div().w(210).text_size(11).text_color(t.dim).truncate()
-        .child(`agents ${secs(p.agents)} · waiting on you ${secs(p.human)}`)));
+    const W = 220;
+    // The bar is the phase's wall time: active time (the factory working) then your time (waiting on you).
+    const rows = Object.entries(d.phases).map(([id, p]) => {
+      const w = Math.max(3, Math.round((p.wall / max) * W));
+      const wy = p.wall ? Math.round((p.human / p.wall) * w) : 0;
+      return h_flex().id(`dur-${id}`).gap(10).items_center()
+        .tooltip(`${PHASE_LABEL[id]}: ${secs(p.wall)} wall · ${secs(p.active_time ?? p.wall)} active (the factory working) · `
+          + `${secs(p.human)} yours (waiting on you${p.gates ? `, ${secs(p.gates)} of it at the gate` : ""}) · agents ran ${secs(p.agents)}`)
+        .child(div().w(56).text_size(12).text_color(t.foreground).child(PHASE_LABEL[id]))
+        .child(div().w(64).text_right().text_size(12).font_family("monospace").text_color(p.active ? c.active : t.foreground).child(secs(p.active_time ?? p.wall)))
+        .child(div().w(W).flex_none().h(8).rounded(4).bg(alpha(t.border, "66"))
+          .child(h_flex().h(8).w(w)
+            .child(div().h(8).rounded_l(4).when(!wy, (x) => x.rounded_r(4)).bg(p.active ? c.active : c.done).w(w - wy))
+            .when(wy > 0, (x) => x.child(div().h(8).rounded_r(4).when(wy === w, (y) => y.rounded_l(4)).bg(alpha(c.waiting, "aa")).w(wy)))))
+        .child(div().w(230).text_size(11).text_color(t.dim).truncate()
+          .child(`agents ${secs(p.agents)} · yours ${secs(p.human)}${p.gates ? ` (gate ${secs(p.gates)})` : ""} · wall ${secs(p.wall)}`));
+    });
+    const done = this.snap.state.phase === "done";
     return this.card(t, "durations")
-      .child(this.title(t, "Durations", `${secs(d.total)} ${this.snap.state.phase === "done" ? "total" : "so far"} · since ${hhmm(d.start)}`))
-      .children(rows);
+      .child(this.title(t, "Durations", `${secs(d.active_time ?? d.total)} active · ${secs(d.human ?? 0)} yours · `
+        + `${secs(d.total)} ${done ? "total" : "so far"} · since ${hhmm(d.start)}`))
+      .children(rows)
+      .child(h_flex().gap(14).items_center().text_size(10.5).text_color(t.dim)
+        .child(h_flex().gap(5).items_center().child(div().size(8).rounded(2).bg(c.done)).child("active"))
+        .child(h_flex().gap(5).items_center().child(div().size(8).rounded(2).bg(alpha(c.waiting, "aa"))).child("waiting on you"))
+        .when(d.tracked === false, (x) => x.child(div().child("· recorded before turn tracking: only gate waits count as yours"))));
   }
 
   now(t, c) {
@@ -784,7 +800,7 @@ export default class FactoryDashboard extends View {
 
   timeline(t) {
     const all = this.snap.events.filter((e) => e.type !== "agent_link");
-    const noise = new Set(["agent_start", "agent_stop", "session"]);
+    const noise = new Set(["agent_start", "agent_stop", "session", "turn_end", "prompt", "ask"]);
     const label = (e) => {
       switch (e.type) {
         case "phase": return `${e.phase}: ${e.status}${e.reason ? " — " + e.reason : ""}`;
@@ -797,6 +813,9 @@ export default class FactoryDashboard extends View {
         case "agent_stop": return `agent finished (${e.agent_type ?? "helper"})`;
         case "session": return `session ${e.source ?? "bound"}${e.terminal ? " in " + e.terminal : ""}`;
         case "handoff": return `worktree session opened`;
+        case "turn_end": return `turn ended: waiting on you`;
+        case "prompt": return `you replied`;
+        case "ask": return e.status === "open" ? `question asked` : `question answered`;
         default: return `${e.type}${e.text ? ": " + e.text : ""}`;
       }
     };
@@ -816,7 +835,7 @@ export default class FactoryDashboard extends View {
       const p = d[g.phase];
       rows.push(h_flex().id(`tg-${gi}`).gap(10).items_center().pt(gi ? 8 : 0).pb(2).border_b(1).border_color(t.border)
         .child(div().text_size(11).font_semibold().text_color(t.foreground).child((PHASE_LABEL[g.phase] ?? g.phase).toUpperCase()))
-        .child(div().text_size(11).text_color(t.dim).child(p ? `${secs(p.wall)} · agents ${secs(p.agents)} · waiting on you ${secs(p.human)}` : "")));
+        .child(div().text_size(11).text_color(t.dim).child(p ? `${secs(p.wall)} · active ${secs(p.active_time ?? p.wall)} · agents ${secs(p.agents)} · yours ${secs(p.human)}` : "")));
       [...g.evs].reverse().forEach((e, i) => rows.push(h_flex().id(`ev-${gi}-${i}`).gap(10).items_start()
         .child(div().w(118).flex_none().text_size(11).font_family("monospace").text_color(t.dim).child(`${MONTHS[new Date(e.ts).getMonth()]} ${new Date(e.ts).getDate()} ${hhmm(e.ts)}`))
         .child(div().flex_1().text_size(12).text_color(noise.has(e.type) || e.type === "agent_launch" ? t.muted : t.foreground).child(label(e)))));
