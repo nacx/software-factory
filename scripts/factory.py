@@ -1049,19 +1049,32 @@ def _hook(data):
     if not slug:
         return
     fdir = brain / "features" / slug
+    if ev == "UserPromptSubmit":
+        # The person answered: the wait that started at the last turn_end ends here (human time).
+        emit(fdir, "prompt", session_id=sid)
+        return
     if ev == "Stop":
         # Before the conductor ends its turn: if nothing is running, nobody is being asked anything,
         # and the feature has a next action, block once and hand it the ground truth.
-        if data.get("stop_hook_active"):
-            return
-        stat = compute_status(fdir)
-        if stat.get("phase") in ("build", "review", "learn") and not stat["running"] and not stat["human"]:
-            print(json.dumps({"decision": "block", "reason": (
-                f"factory: feature '{slug}' has work pending and no agent is running. "
-                f"Next: {stat['next']}. Do it now, or, if you are deliberately handing control to the "
-                f"user (a question, a gate), say so explicitly and stop again.")}))
+        if not data.get("stop_hook_active"):
+            stat = compute_status(fdir)
+            if stat.get("phase") in ("build", "review", "learn") and not stat["running"] and not stat["human"]:
+                print(json.dumps({"decision": "block", "reason": (
+                    f"factory: feature '{slug}' has work pending and no agent is running. "
+                    f"Next: {stat['next']}. Do it now, or, if you are deliberately handing control to the "
+                    f"user (a question, a gate), say so explicitly and stop again.")}))
+                return
+        # The turn really ends: from here until the next prompt, the feature waits on the person
+        # (unless agents are still running; phase_times subtracts their time).
+        emit(fdir, "turn_end", session_id=sid)
         return
     ti = data.get("tool_input") or {}
+    if data.get("tool_name") == "AskUserQuestion":
+        # A question dialog inside a turn: open until the person answers.
+        if ev in ("PreToolUse", "PostToolUse"):
+            emit(fdir, "ask", tool_use_id=data.get("tool_use_id"), session_id=sid,
+                 status="open" if ev == "PreToolUse" else "answered")
+        return
     if data.get("tool_name") == "SendMessage":
         # Continuing an earlier agent (retry, small fix brief): it is running again until its next stop.
         if ev == "PreToolUse" and ti.get("to"):
