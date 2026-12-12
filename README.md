@@ -135,7 +135,8 @@ relevant brain), so reviewers don't each re-explore the code.
 
 The plan gate also offers to approve in the other mode, and recommends full when a plan touches
 authentication, secrets, infrastructure, public APIs or data migrations. To compare the modes on real
-numbers (tokens, cost, time, rounds, findings fixed): `python3 <plugin>/scripts/factory.py compare`.
+numbers (tokens, cost, rounds, findings fixed, and active time, which leaves out the time the feature
+waited on you): `python3 <plugin>/scripts/factory.py compare`.
 
 ## Worktrees
 
@@ -168,7 +169,8 @@ verdict and the conductor); Flow and Swimlanes show every agent
 and hand-off over time.
 
 The **Run** view shows where the feature is in the lifecycle, what is running now and what comes next,
-and every review round with its verdict and findings. Click any phase or artifact to read it beside the
+every review round with its verdict and findings, and how long each phase took, split into active time
+(the factory working) and your time (answering, approving, away). Click any phase or artifact to read it beside the
 run, with Mermaid diagrams rendered and code coloured. See the [dashboard tour](#dashboard-tour) below.
 
 The **Cost** view shows where a feature's tokens and money go: totals, cumulative usage over time, and

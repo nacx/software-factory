@@ -130,8 +130,9 @@ architecture reviewer's design critique); they differ in how build and review sp
 ## Events (`FEATURE/events.jsonl`): feed the live dashboard
 
 Emit milestone events with `python3 $F event <slug> <type> k=v ...` (values may be JSON).
-Subagent launches and completions are recorded **automatically** by the plugin hooks for sessions
-bound to the feature, so don't emit those yourself. Always pass a short, specific `description`
+Subagent launches and completions, and the time the feature waits on the person (turn ends, prompts,
+question dialogs: `turn_end`, `prompt`, `ask`), are recorded **automatically** by the plugin hooks for
+sessions bound to the feature, so don't emit those yourself. Always pass a short, specific `description`
 to the Agent tool (e.g. `review r2: security`, `slice 3: write manifests`): it's the label the dashboard shows.
 
 | When | Event |
