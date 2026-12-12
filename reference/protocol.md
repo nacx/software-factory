@@ -9,7 +9,8 @@ Every factory skill and agent follows these rules. Read this file before startin
 A feature lives in `FEATURE=$BRAIN/features/<slug>/`. The brain always lives in the **main checkout**
 (git-excluded) and is shared by every worktree; `factory.py` finds it from any worktree. It is a worktree
 of the orphan `factory` branch (set up by `python3 $F brain init` during onboarding), which is how the
-team shares it without committing it to the code branches.
+team shares it without committing it to the code branches, unless the user chose a **private** brain
+(`git config factory.brain private`): then it is a plain directory and is never synced.
 
 | Phases | Code is read/written in |
 |--------|-------------------------|

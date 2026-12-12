@@ -14,7 +14,7 @@ conversation lean: heavy work happens in phase skills and subagents. Read
 
 Run `python3 $F paths`. If `BRAIN/project.md` is missing, run `python3 $F brain init`: when a teammate
 already shares the brain it is checked out in a few seconds (`action: joined`, `project_md: true`), and
-you continue. Otherwise tell the user the project needs onboarding (the first step on any project, even
+you continue. It never creates or publishes a brain on its own (`needs_decision`: onboarding asks). Otherwise tell the user the project needs onboarding (the first step on any project, even
 an empty one) and invoke the `factory:onboard` skill first.
 
 When the brain exists, pull the team's latest with `python3 $F brain sync -m "<slug>: resume"` (or

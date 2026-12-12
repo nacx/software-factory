@@ -9,8 +9,8 @@
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
   local <slug> key=value ...           record machine-local feature state in state.local.md (worktree=<path>)
   brain status [--no-fetch]            how the brain is stored (none|plain|worktree) and shared (branch, ahead/behind)
-  brain init [--replace-local]         make the brain a worktree of the shared `factory` branch: join it, create
-                                       it, or migrate a private brain onto it (exit 3: needs a decision)
+  brain init [--shared|--private]      set the brain up: join the team's `factory` branch, create it, migrate a
+                                       private brain onto it, or keep it private (exit 3: the user must choose)
   brain sync [-m msg] [--confirmed] [--continue|--abort]
                                        commit the brain, rebase onto origin/factory, push (retries); honors
                                        brain.sync auto|ask|off; exit 3 = conflict or rejected push
@@ -287,19 +287,40 @@ def add_brain_worktree(main, brain, br):
         raise SystemExit(f"error: git worktree add {brain} {br}: {r.stderr.strip()}")
 
 
-def brain_init(p, replace_local=False):
-    """Sets up BRAIN as a worktree of the shared brain branch. Actions:
+def brain_choice(main):
+    """shared | private | "" (not chosen yet): `git config factory.brain`, per clone, never shared."""
+    v = git("config", "--get", "factory.brain", cwd=main).stdout.strip()
+    return v if v in ("shared", "private") else ""
+
+
+def brain_init(p, choice=None):
+    """Sets up the brain as the user chose (`choice`, else `git config factory.brain`). Actions:
+      private    kept private: a plain directory, excluded from git, never committed or pushed
       joined     the branch exists (on origin or locally): check it out at BRAIN
       created    no branch yet: create it (orphan) with the .gitignore, commit and push
       migrated   BRAIN was a private directory and no branch exists: move its content onto a new branch
       replaced   BRAIN was private but the team already shares one (--replace-local): back the private
                  one up, join the shared one, bring back its machine-local files and its own features
       ready      already set up
-    Exit 3 with needs_decision when a private brain meets an existing shared branch."""
+    Exit 3 with needs_decision (nothing changed) when the user must choose: `share_or_private` (no
+    shared brain exists yet, so sharing would create and push one) or `join_or_private` (a private brain
+    here, and the team already shares one). Joining an existing shared brain needs no decision."""
     main, brain = p["MAIN_ROOT"], Path(p["BRAIN"])
     info = brain_info(p)
     br, mode = info["branch"], info["mode"]
-    out = {"branch": br, "brain": str(brain), "excluded_now": ensure_excluded(p)}
+    want = choice or brain_choice(main)
+    out = {"branch": br, "brain": str(brain), "choice": want or None, "excluded_now": ensure_excluded(p)}
+    if want == "private":
+        if mode == "worktree":
+            out.update(action="error", error="the brain is already shared (a worktree of the "
+                       f"'{br}' branch); making it private again isn't automatic")
+            return out, info
+        if choice:
+            git("config", "factory.brain", "private", cwd=main)
+        brain.mkdir(parents=True, exist_ok=True)
+        ensure_brain_gitignore(brain)
+        out["action"] = "private"
+        return out, info
     if mode == "worktree":
         out["action"] = "ready"
         return out, info
@@ -307,14 +328,20 @@ def brain_init(p, replace_local=False):
         out.update(action="error", error=f"{brain} is a git checkout but not on the '{br}' branch: fix it by hand")
         return out, info
     exists = info["remote_branch"] or info["local_branch"]
+    feats = sorted(d.name for d in (brain / "features").glob("*") if d.is_dir()) \
+        if mode == "plain" and (brain / "features").is_dir() else []
+    if want != "shared" and mode == "plain" and exists:
+        out.update(action="needs_decision", decision="join_or_private",
+                   reason="private brain here, and the team already shares one", local_features=feats)
+        return out, info
+    if want != "shared" and not exists:
+        out.update(action="needs_decision", decision="share_or_private",
+                   reason="no shared brain yet: sharing creates the branch and pushes it to origin",
+                   private_brain=mode == "plain", local_features=feats)
+        return out, info
     if exists and not info["local_branch"]:
         git("branch", "--track", br, f"origin/{br}", cwd=main, check=True)
-    if mode == "plain" and exists and not replace_local:
-        feats = sorted(d.name for d in (brain / "features").glob("*") if d.is_dir()) \
-            if (brain / "features").is_dir() else []
-        out.update(action="needs_decision", reason="private brain here, and the team already shares one",
-                   local_features=feats)
-        return out, info
+    git("config", "factory.brain", "shared", cwd=main)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = None
     if mode == "plain":
@@ -519,12 +546,15 @@ def cmd_brain(args):
                           "changed": ensure_brain_gitignore(p["BRAIN"])}))
     elif sub == "status":
         out = brain_info(p, fetch="--no-fetch" not in args)
+        out["choice"] = brain_choice(p["MAIN_ROOT"]) or None
         out["sync_setting"] = brain_sync_setting(p)
         out["last_sync"] = last_sync(p["BRAIN"])
         print(json.dumps(out, indent=2))
     elif sub == "init":
+        choice = "private" if "--private" in args else \
+            "shared" if ("--shared" in args or "--replace-local" in args) else None
         with BrainLock(p):
-            out, info = brain_init(p, replace_local="--replace-local" in args)
+            out, info = brain_init(p, choice)
         out["project_md"] = (Path(p["BRAIN"]) / "project.md").exists()
         out["empty_repo"] = info["empty_repo"]
         out["origin"], out["online"] = info["origin"], info["online"]

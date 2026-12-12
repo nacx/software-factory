@@ -1,7 +1,7 @@
 ---
 name: onboard
 description: Set up the team's shared project brain (.factory/, a worktree of the `factory` branch; joins it when a teammate already shares one), then build or refresh it by analyzing the codebase's architecture, conventions, reusable abstractions and toolchain, then confirming with the user. Use when starting to use the factory on a project (even an empty repository), when the brain is missing, or when asked to refresh/re-learn the architecture.
-argument-hint: "[refresh] [focus area]"
+argument-hint: "[refresh] [share | private] [focus area]"
 ---
 
 # Onboard a project into the software factory
@@ -16,31 +16,44 @@ determines quality everywhere downstream. **Every claim must be backed by eviden
 `F=${CLAUDE_PLUGIN_ROOT}/scripts/factory.py`. Run `python3 $F paths` and keep `BRAIN`, `GLOBAL`,
 `MAIN_ROOT`. Analyze the code at `MAIN_ROOT`, never in a worktree: the brain describes the default branch.
 
-## 1. Set up the shared brain
+## 1. Set up the brain: shared or private
 
-The brain is shared with the team on its own orphan branch (`factory`, or `git config
-factory.brainBranch`), checked out as a worktree at `BRAIN` and excluded from the main checkout, so it
-never appears in the code branches. Onboarding is the first step on every project, even an empty one.
+The brain is either **shared** with the team on its own orphan branch (`factory`, or `git config
+factory.brainBranch`), checked out as a worktree at `BRAIN`, or **private**: a plain directory at `BRAIN`
+that is never committed or pushed. Either way it is excluded from the main checkout, so it never appears
+in the code branches. The choice is per clone (`git config factory.brain shared|private`), asked once.
+Onboarding is the first step on every project, even an empty one.
 
-Run `python3 $F brain init` and act on `action`:
+Run `python3 $F brain init` (add `--shared` or `--private` if the user already said which they want, e.g.
+`/factory:onboard private`) and act on `action`:
 
 | `action` | Meaning | Next |
 |----------|---------|------|
 | `joined` | a teammate already shares a brain: it is now checked out at `BRAIN` | if `project_md` is true, tell the user they joined the team's brain and **stop here**, unless they asked for `refresh` or `project.md`'s onboarding commit is more than ~50 commits behind `origin/<default>` (then offer a refresh). Otherwise continue in fresh mode |
-| `ready` | already set up | continue (refresh mode if `project.md` exists) |
-| `created` | no brain yet: the branch was created with the `.gitignore` | continue in fresh mode (or bootstrap mode, below) |
-| `migrated` | a private `.factory/` was moved onto the new branch (worktree paths moved to `state.local.md`) | tell the user it is now shared; continue in refresh mode |
-| `needs_decision` (exit 3) | a private `.factory/` exists here and the team already shares one | ask (below) |
+| `ready` | already shared and set up | continue (refresh mode if `project.md` exists) |
+| `private` | private brain, by the user's choice | continue (refresh mode if `project.md` exists); never sync |
+| `created` | the shared branch was created with the `.gitignore` | continue in fresh mode (or bootstrap mode, below) |
+| `migrated` | a private `.factory/` was moved onto the new shared branch (worktree paths moved to `state.local.md`) | tell the user it is now shared; continue in refresh mode |
+| `replaced` | the private brain was backed up and the team's one joined | merge, as described below |
+| `needs_decision` (exit 3, nothing changed) | the user must choose (`decision`) | ask (below), then run `brain init` again with the answer |
 | `error` (exit 3) | show `error` and stop | |
 
-For `needs_decision`, ask with `AskUserQuestion`:
-- **Join the team's brain (Recommended)**: `python3 $F brain init --replace-local`. The private brain is
-  kept as a backup, its features that the shared brain doesn't have (`local_features`) are imported and
-  pushed, and its machine-local files are restored. Then compare the backup's `project.md`,
-  `architecture.md`, `conventions.md`, `abstractions.md`, `learnings.md` and `decisions/` with the shared
-  ones, propose what is worth merging (in batches, as in the learn phase), apply what the user approves,
-  and tell them the backup path to delete.
-- **Keep my private brain**: change nothing; the brain stays local and is never synced.
+**`decision: share_or_private`**: no shared brain exists yet. Ask with `AskUserQuestion`:
+- **Share with the team (Recommended)**: `python3 $F brain init --shared`. Creates the `factory` branch
+  and pushes it to `origin`, so teammates who onboard join it. If `private_brain` is true, say that the
+  existing brain and its features (`local_features`) will be published.
+- **Keep it private**: `python3 $F brain init --private`. The brain stays on this machine only; nothing
+  is committed or pushed. It can be shared later with `/factory:onboard share` (`brain init --shared`
+  migrates it onto the branch).
+
+**`decision: join_or_private`**: a private brain here, and the team already shares one. Ask:
+- **Join the team's brain (Recommended)**: `python3 $F brain init --shared`. The private brain is kept as
+  a backup, its features that the shared brain doesn't have (`local_features`) are imported and pushed,
+  and its machine-local files are restored. Then compare the backup's `project.md`, `architecture.md`,
+  `conventions.md`, `abstractions.md`, `learnings.md` and `decisions/` with the shared ones, propose what
+  is worth merging (in batches, as in the learn phase), apply what the user approves, and tell them the
+  backup path to delete.
+- **Keep my private brain**: `python3 $F brain init --private`. The team's brain is ignored on this clone.
 
 `push` in the output says whether the branch reached `origin`: `ok`; `no_remote` (it is pushed once
 `origin` exists); `offline` (pushed at the next sync); `rejected` (permissions or branch rules: show

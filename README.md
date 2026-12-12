@@ -39,8 +39,9 @@ Then restart open Claude sessions (including the ones in feature worktrees): a r
 version it started with. The Herdr dashboard mod is reinstalled automatically when it changes. Your
 project brains (`.factory/`) are not touched by updates.
 
-The project brain is shared with your team on an orphan `factory` branch of the project's own repository,
-checked out at `.factory/` and never committed to the code branches. The factory pulls and pushes it at its
+Onboarding asks whether the project brain is shared or private. Shared, it lives on an orphan `factory`
+branch of the project's own repository, checked out at `.factory/` and never committed to the code
+branches (teammates who onboard join it). Private, `.factory/` stays on your machine and is never pushed. The factory pulls and pushes it at its
 checkpoints (`brain.sync: auto | ask | off` in `.factory/project.md`). If your CI runs on every branch, add
 `branches-ignore: [factory]`.
 
@@ -97,8 +98,8 @@ The worktree handoff detects this and passes `--plugin-dir` to the worktree sess
 ## Use
 
 ```
-/factory:onboard                 # first step on any project: set up the team's shared brain (.factory/, on the
-                                 # `factory` branch) and learn the architecture; joins it if a teammate already did
+/factory:onboard                 # first step on any project: set up the brain (.factory/, shared on the `factory`
+                                 # branch or private) and learn the architecture; joins a teammate's shared brain
 /factory:feature <idea | #123 | path/to/rfc.md>
 /factory:feature status          # list / resume features
 /factory:onboard refresh         # re-learn after the codebase moved on
