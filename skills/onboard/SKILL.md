@@ -1,6 +1,6 @@
 ---
 name: onboard
-description: Set up the team's shared project brain (.factory/, a worktree of the `factory` branch; joins it when a teammate already shares one), then build or refresh it by analyzing the codebase's architecture, conventions, reusable abstractions and toolchain, then confirming with the user. Use when starting to use the factory on a project (even an empty repository), when the brain is missing, or when asked to refresh/re-learn the architecture.
+description: Set up the team's shared project brain (.factory/, pushed to origin as refs/factory/brain; joins it when a teammate already shares one), then build or refresh it by analyzing the codebase's architecture, conventions, reusable abstractions and toolchain, then confirming with the user. Use when starting to use the factory on a project (even an empty repository), when the brain is missing, or when asked to refresh/re-learn the architecture.
 argument-hint: "[refresh] [share | private] [focus area]"
 ---
 
@@ -18,8 +18,9 @@ determines quality everywhere downstream. **Every claim must be backed by eviden
 
 ## 1. Set up the brain: shared or private
 
-The brain is either **shared** with the team on its own orphan branch (`factory`, or `git config
-factory.brainBranch`), checked out as a worktree at `BRAIN`, or **private**: a plain directory at `BRAIN`
+The brain is either **shared** with the team, as an orphan history pushed to `origin` under the custom ref
+`refs/factory/brain` (not a branch, so the Git host shows no branch, pull-request banner or CI run for it)
+and checked out as a worktree of a local `factory` branch at `BRAIN`, or **private**: a plain directory at `BRAIN`
 that is never committed or pushed. Either way it is excluded from the main checkout, so it never appears
 in the code branches. The choice is per clone (`git config factory.brain shared|private`), asked once.
 Onboarding is the first step on every project, even an empty one.
@@ -39,8 +40,8 @@ Run `python3 $F brain init` (add `--shared` or `--private` if the user already s
 | `error` (exit 3) | show `error` and stop | |
 
 **`decision: share_or_private`**: no shared brain exists yet. Ask with `AskUserQuestion`:
-- **Share with the team (Recommended)**: `python3 $F brain init --shared`. Creates the `factory` branch
-  and pushes it to `origin`, so teammates who onboard join it. If `private_brain` is true, say that the
+- **Share with the team (Recommended)**: `python3 $F brain init --shared`. Creates the brain's history
+  and pushes it to `origin` (`refs/factory/brain`), so teammates who onboard join it. If `private_brain` is true, say that the
   existing brain and its features (`local_features`) will be published.
 - **Keep it private**: `python3 $F brain init --private`. The brain stays on this machine only; nothing
   is committed or pushed. It can be shared later with `/factory:onboard share` (`brain init --shared`
@@ -57,12 +58,12 @@ Run `python3 $F brain init` (add `--shared` or `--private` if the user already s
 
 `push` in the output says whether the branch reached `origin`: `ok`; `no_remote` (it is pushed once
 `origin` exists); `offline` (pushed at the next sync); `rejected` (permissions or branch rules: show
-`push_error`, and tell the user the brain stays local until someone with access pushes the `factory`
-branch). Never let a push failure stop onboarding.
+`push_error`, and tell the user the brain stays local until someone with access pushes it; if the host
+rejects custom refs, suggest `git config factory.brainRef refs/heads/factory`, which stores it as a branch
+and must then be set by the whole team). Never let a push failure stop onboarding.
 
-The first time the branch is created, check two things and tell the user if they apply: CI workflows
-that run on pushes to every branch (`on: push` without `branches:`) will run on `factory` (suggest
-`branches-ignore: [factory]`), and repository rules that cover all branches may block pushes to it.
+Tell the user once not to run `git push --all` in this repository: it would also push the local
+`factory` branch as a regular branch.
 
 Then:
 1. If `GLOBAL/` is missing create it, and if `GLOBAL/learnings.md` doesn't exist, copy

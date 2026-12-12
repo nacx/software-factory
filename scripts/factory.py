@@ -9,10 +9,10 @@
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
   local <slug> key=value ...           record machine-local feature state in state.local.md (worktree=<path>)
   brain status [--no-fetch]            how the brain is stored (none|plain|worktree) and shared (branch, ahead/behind)
-  brain init [--shared|--private]      set the brain up: join the team's `factory` branch, create it, migrate a
+  brain init [--shared|--private]      set the brain up: join the team's brain (origin refs/factory/brain), create it, migrate a
                                        private brain onto it, or keep it private (exit 3: the user must choose)
   brain sync [-m msg] [--confirmed] [--continue|--abort]
-                                       commit the brain, rebase onto origin/factory, push (retries); honors
+                                       commit the brain, rebase onto the team's latest, push (retries); honors
                                        brain.sync auto|ask|off; exit 3 = conflict or rejected push
   brain gitignore                      write the brain's .gitignore (machine-local files never shared)
   feature-for-cwd                      print the slug whose worktree is the current worktree
@@ -123,21 +123,40 @@ def brain_branch(main):
     return git("config", "--get", "factory.brainBranch", cwd=main).stdout.strip() or "factory"
 
 
+def brain_remote_ref(main):
+    """Where the brain lives on origin: `git config factory.brainRef`, else `refs/factory/brain`. A custom
+    ref, not a branch, so hosts don't list it, offer pull requests for it, run CI on it or apply branch
+    rules to it, and plain clones don't fetch it. `refs/heads/<name>` stores it as a branch instead (for
+    hosts that reject custom refs, or to browse it on the web). The whole team must use the same value."""
+    return git("config", "--get", "factory.brainRef", cwd=main).stdout.strip() or "refs/factory/brain"
+
+
+def brain_tracking_ref(main):
+    """Local copy of the remote brain ref. Outside refs/remotes/origin/ for a custom ref, where
+    `git fetch --prune` would delete it (origin has no such branch)."""
+    remote = brain_remote_ref(main)
+    if remote.startswith("refs/heads/"):
+        return f"refs/remotes/origin/{remote[len('refs/heads/'):]}"
+    return f"refs/factory-origin/{remote[len('refs/'):]}"
+
+
 def has_origin(cwd):
     return git("remote", "get-url", "origin", cwd=cwd).returncode == 0
 
 
-def fetch_brain(main, br):
-    """Fetches origin/<br>. Returns (online, remote_exists); offline falls back to the last fetch."""
+def fetch_brain(main):
+    """Fetches the remote brain ref into its tracking ref. Returns (online, remote_exists); offline
+    falls back to the last fetch."""
     if not has_origin(main):
         return False, False
-    r = git("fetch", "--quiet", "origin", f"+refs/heads/{br}:refs/remotes/origin/{br}", cwd=main)
+    remote, tracking = brain_remote_ref(main), brain_tracking_ref(main)
+    r = git("fetch", "--quiet", "origin", f"+{remote}:{tracking}", cwd=main)
     if r.returncode == 0:
         return True, True
     if "couldn't find remote ref" in r.stderr.lower():
-        git("update-ref", "-d", f"refs/remotes/origin/{br}", cwd=main)  # deleted upstream
+        git("update-ref", "-d", tracking, cwd=main)  # deleted upstream
         return True, False
-    return False, ref_exists(main, f"refs/remotes/origin/{br}")
+    return False, ref_exists(main, tracking)
 
 
 def ref_exists(cwd, ref):
@@ -179,17 +198,18 @@ def ensure_excluded(p):
 def brain_info(p, fetch=True):
     main, brain = p["MAIN_ROOT"], p["BRAIN"]
     br = brain_branch(main)
-    online, remote = fetch_brain(main, br) if fetch else (None, ref_exists(main, f"refs/remotes/origin/{br}"))
+    tracking = brain_tracking_ref(main)
+    online, remote = fetch_brain(main) if fetch else (None, ref_exists(main, tracking))
     mode = brain_mode(brain, br)
     out = {"brain": brain, "branch": br, "mode": mode, "origin": has_origin(main), "online": online,
-           "remote_branch": remote, "local_branch": ref_exists(main, f"refs/heads/{br}"),
+           "remote_ref": brain_remote_ref(main), "remote_exists": remote, "local_branch": ref_exists(main, f"refs/heads/{br}"),
            "empty_repo": not ref_exists(main, "HEAD"),
            "project_md": (Path(brain) / "project.md").exists()}
     if mode == "worktree":
         dirty = [l for l in git("status", "--porcelain", cwd=brain).stdout.splitlines() if l.strip()]
         out["dirty"] = len(dirty)
         if remote:
-            r = git("rev-list", "--left-right", "--count", f"HEAD...origin/{br}", cwd=brain)
+            r = git("rev-list", "--left-right", "--count", f"HEAD...{tracking}", cwd=brain)
             out["ahead"], out["behind"] = (int(x) for x in r.stdout.split()) if r.returncode == 0 else (0, 0)
         else:
             out["ahead"] = int(git("rev-list", "--count", "HEAD", cwd=brain).stdout.strip() or 0)
@@ -261,12 +281,15 @@ def classify_push(stderr):
     return "error"
 
 
-def brain_push(p, brain, br):
-    """One push attempt of the brain branch. {"push": ok | no_remote | behind | rejected | offline | error}."""
-    if not has_origin(p["MAIN_ROOT"]):
+def brain_push(p, brain):
+    """One push attempt of the brain to its remote ref.
+    {"push": ok | no_remote | behind | rejected | offline | error}."""
+    main = p["MAIN_ROOT"]
+    if not has_origin(main):
         return {"push": "no_remote"}
-    r = git("push", "--quiet", "-u", "origin", f"HEAD:refs/heads/{br}", cwd=brain)
+    r = git("push", "--quiet", "origin", f"HEAD:{brain_remote_ref(main)}", cwd=brain)
     if r.returncode == 0:
+        git("update-ref", brain_tracking_ref(main), "HEAD", cwd=brain)  # git only does this for branches
         return {"push": "ok"}
     return {"push": classify_push(r.stderr), "push_error": r.stderr.strip()[-500:]}
 
@@ -327,7 +350,7 @@ def brain_init(p, choice=None):
     if mode == "other":
         out.update(action="error", error=f"{brain} is a git checkout but not on the '{br}' branch: fix it by hand")
         return out, info
-    exists = info["remote_branch"] or info["local_branch"]
+    exists = info["remote_exists"] or info["local_branch"]
     feats = sorted(d.name for d in (brain / "features").glob("*") if d.is_dir()) \
         if mode == "plain" and (brain / "features").is_dir() else []
     if want != "shared" and mode == "plain" and exists:
@@ -340,7 +363,7 @@ def brain_init(p, choice=None):
                    private_brain=mode == "plain", local_features=feats)
         return out, info
     if exists and not info["local_branch"]:
-        git("branch", "--track", br, f"origin/{br}", cwd=main, check=True)
+        git("branch", br, brain_tracking_ref(main), cwd=main, check=True)
     git("config", "factory.brain", "shared", cwd=main)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = None
@@ -389,8 +412,8 @@ def brain_init(p, choice=None):
         out.pop("backup")
     out["action"] = "joined" if exists and not backup else "replaced" if exists else \
         "migrated" if backup else "created"
-    if out.get("commit") or not info["remote_branch"]:
-        out.update(brain_push(p, str(brain), br))
+    if out.get("commit") or not info["remote_exists"]:
+        out.update(brain_push(p, str(brain)))
     return out, info
 
 
@@ -441,10 +464,10 @@ def unmerged(brain):
     return [f for f in git("diff", "--name-only", "--diff-filter=U", cwd=brain).stdout.splitlines() if f]
 
 
-def brain_rebase(brain, br):
-    """Rebases local brain commits onto origin/<br>. Returns None, or the conflicted files (the rebase
+def brain_rebase(brain, tracking):
+    """Rebases local brain commits onto the fetched remote brain (`tracking`). Returns None, or the conflicted files (the rebase
     is left in progress for `brain sync --continue` / `--abort`)."""
-    r = git("rebase", "--quiet", f"origin/{br}", cwd=brain)
+    r = git("rebase", "--quiet", tracking, cwd=brain)
     if r.returncode == 0:
         return None
     files = unmerged(brain)
@@ -484,16 +507,16 @@ def brain_sync(p, message=None, confirmed=False, cont=False, abort=False):
             return {**out, "sync": "conflict", "files": files or [], "error": r.stderr.strip()[-300:]}
         out["continued"] = True
     out["commit"] = brain_commit(brain, message or "factory: update brain")
-    online, remote = fetch_brain(main, br)
+    online, remote = fetch_brain(main)
     out["online"] = online
     for _attempt in range(3):
         if remote:
-            files = brain_rebase(brain, br)
+            files = brain_rebase(brain, brain_tracking_ref(main))
             if files:
                 return {**out, "sync": "conflict", "files": files,
                         "note": "resolve the conflicts in these brain files (keep both sides' intent), "
                                 "then brain sync --continue; or brain sync --abort"}
-            ahead = int(git("rev-list", "--count", f"origin/{br}..HEAD", cwd=brain).stdout.strip() or 0)
+            ahead = int(git("rev-list", "--count", f"{brain_tracking_ref(main)}..HEAD", cwd=brain).stdout.strip() or 0)
         else:
             ahead = int(git("rev-list", "--count", "HEAD", cwd=brain).stdout.strip() or 0)
         out["unpushed"] = ahead
@@ -503,15 +526,15 @@ def brain_sync(p, message=None, confirmed=False, cont=False, abort=False):
             return {**out, "sync": "pending", "push": "offline"}
         if setting == "ask" and not confirmed:
             return {**out, "sync": "pending", "push": "awaiting_confirmation"}
-        res = brain_push(p, brain, br)
+        res = brain_push(p, brain)
         out.update(res)
         if res["push"] == "ok":
             out["unpushed"] = 0
             return {**out, "sync": "ok"}
         if res["push"] != "behind":
             return {**out, "sync": "pending" if res["push"] in ("offline", "no_remote") else "failed"}
-        online, remote = fetch_brain(main, br)
-    return {**out, "sync": "failed", "push": "behind", "note": "the branch kept moving; retry"}
+        online, remote = fetch_brain(main)
+    return {**out, "sync": "failed", "push": "behind", "note": "the remote brain kept moving; retry"}
 
 
 def record_sync(brain, res):

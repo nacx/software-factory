@@ -39,11 +39,14 @@ Then restart open Claude sessions (including the ones in feature worktrees): a r
 version it started with. The Herdr dashboard mod is reinstalled automatically when it changes. Your
 project brains (`.factory/`) are not touched by updates.
 
-Onboarding asks whether the project brain is shared or private. Shared, it lives on an orphan `factory`
-branch of the project's own repository, checked out at `.factory/` and never committed to the code
-branches (teammates who onboard join it). Private, `.factory/` stays on your machine and is never pushed. The factory pulls and pushes it at its
-checkpoints (`brain.sync: auto | ask | off` in `.factory/project.md`). If your CI runs on every branch, add
-`branches-ignore: [factory]`.
+Onboarding asks whether the project brain is shared or private. Shared, it is pushed to the project's own
+repository under `refs/factory/brain`: a custom ref, not a branch, so GitHub doesn't list it, suggest pull
+requests for it or run CI on it, and plain clones don't download it. Locally it is a worktree of a
+`factory` branch at `.factory/`, never committed to the code branches; teammates who onboard join it.
+Private, `.factory/` stays on your machine and is never pushed. The factory pulls and pushes the shared
+brain at its checkpoints (`brain.sync: auto | ask | off` in `.factory/project.md`). If your Git host
+rejects custom refs, set `git config factory.brainRef refs/heads/factory` (the whole team) to store it as
+a branch.
 
 ## Requirements
 

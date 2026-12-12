@@ -8,8 +8,9 @@ Every factory skill and agent follows these rules. Read this file before startin
 `python3 $F paths` prints `BRAIN`, `GLOBAL`, `MAIN_ROOT`, `WORKTREE_ROOT`, `IN_WORKTREE`, `REPO`.
 A feature lives in `FEATURE=$BRAIN/features/<slug>/`. The brain always lives in the **main checkout**
 (git-excluded) and is shared by every worktree; `factory.py` finds it from any worktree. It is a worktree
-of the orphan `factory` branch (set up by `python3 $F brain init` during onboarding), which is how the
-team shares it without committing it to the code branches, unless the user chose a **private** brain
+of the orphan `factory` branch (set up by `python3 $F brain init` during onboarding), pushed to `origin`
+as the custom ref `refs/factory/brain`, which is how the team shares it without committing it to the code
+branches or showing a branch on GitHub, unless the user chose a **private** brain
 (`git config factory.brain private`): then it is a plain directory and is never synced.
 
 | Phases | Code is read/written in |
@@ -189,7 +190,7 @@ conductor sessions (read from the transcripts); the dashboard's Agents view show
 
 ## Brain sync (shared brain)
 
-The brain is shared with the team on the `factory` branch (`BRAIN` is its worktree). Syncing is the
+The brain is shared with the team through `origin`'s `refs/factory/brain` (`BRAIN` is a worktree of the local `factory` branch). Syncing is the
 factory's job, never the user's: run `python3 $F brain sync -m "<slug>: <what>"` at these checkpoints:
 
 | When | Message |
@@ -199,7 +200,7 @@ factory's job, never the user's: run `python3 $F brain sync -m "<slug>: <what>"`
 | after the learn phase writes the brain, and when the feature is done | `<slug>: learnings` / `<slug>: done` |
 | after onboarding writes the brain | `onboard` / `onboard refresh` |
 
-It commits the brain (never the machine-local files), rebases onto `origin/factory`, and pushes,
+It commits the brain (never the machine-local files), rebases onto the team's latest brain, and pushes,
 retrying when a teammate pushed in between. It is a no-op when the brain isn't shared (`skipped`).
 Act on `sync`:
 
@@ -214,7 +215,7 @@ Act on `sync`:
   Don't leave a conflict open: other sessions read the brain.
 - `failed` with `push: rejected` (exit 3): permissions or branch rules. Never retry with force. Tell the
   user once, with `push_error`, that the brain commits stay local until someone with access pushes the
-  `factory` branch (`git -C <BRAIN> push origin factory`), and continue the feature.
+  brain (`git -C <BRAIN> push origin HEAD:refs/factory/brain`), and continue the feature.
 
 A sync never blocks the feature. `python3 $F status <slug>` shows `brain_sync` while commits are unpushed
 or the last sync failed: mention it at the next gate.
