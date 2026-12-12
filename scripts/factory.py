@@ -29,8 +29,9 @@
                                        the human, review round progress and the next action (any phase)
   usage <slug>                         tokens and model per agent and for the conductor sessions
   cost <slug>                          cost (API list prices), tokens and context, by model/phase/mode/agent (JSON)
-  compare [--json]                     every feature with mode, size, rounds, review outcome, tokens, cost
-                                       and time, and per-mode averages of finished features
+  compare [--json]                     every feature with mode, size, rounds, review outcome, tokens, cost,
+                                       active time, your time and wall time, and per-mode averages of finished
+                                       features (compared on active time)
   limits [<slug>] | limits install     account-wide usage in the current 5-hour and weekly windows, the plan
                                        usage recorded by the factory status line, and estimated limits (JSON);
                                        `install` sets up that status line
@@ -2578,7 +2579,8 @@ def feature_summary(fdir):
             "findings": sum(sum(rv["counts"].values()) for r in rounds for rv in r["reviewers"]),
             "fixed": sum(len(r["fix"]) for r in rounds), "rejected": sum(r["rejected"] for r in rounds),
             "tokens": cost["total_tokens"], "cost": cost["cost"],
-            "elapsed": phase_times(evs, agents, st.get("phase", "spec"), now())["total"]}
+            **{k: d[k] for d in [phase_times(evs, agents, st.get("phase", "spec"), now())]
+               for k in ("total", "active_time", "human", "tracked")}}
 
 
 def cmd_compare(args):
@@ -2589,19 +2591,26 @@ def cmd_compare(args):
     if "--json" in args:
         print(json.dumps(rows, indent=2))
         return
-    fmt = "{:<28} {:<10} {:<6} {:<7} {:>6} {:>6} {:>8} {:>6} {:>8} {:>8} {:>9} {:>8}"
+    fmt = "{:<28} {:<10} {:<6} {:<7} {:>6} {:>6} {:>8} {:>6} {:>8} {:>8} {:>9} {:>8} {:>8} {:>8}"
     print(fmt.format("feature", "mode", "size", "phase", "slices", "rounds", "findings", "fixed", "rejected",
-                     "tokens", "cost", "time"))
+                     "tokens", "cost", "active", "yours", "wall"))
     for r in rows:
         print(fmt.format(r["slug"][:28], r["mode"], r["size"], r["phase"], r["slices"], r["rounds"], r["findings"],
-                         r["fixed"], r["rejected"], tok(r["tokens"]), f"${r['cost']:.2f}", secs_short(r["elapsed"])))
+                         r["fixed"], r["rejected"], tok(r["tokens"]), f"${r['cost']:.2f}",
+                         secs_short(r["active_time"]) + ("" if r["tracked"] else "*"),
+                         secs_short(r["human"]) + ("" if r["tracked"] else "*"), secs_short(r["total"])))
+    if any(not r["tracked"] for r in rows):
+        print("* recorded before turn tracking: 'yours' counts only gate waits, so 'active' is an upper bound")
     done = [r for r in rows if r["phase"] == "done" and r["mode"] in MODES]
     for m in MODES:
         g = [r for r in done if r["mode"] == m]
         if g:
             avg = lambda k: sum(r[k] for r in g) / len(g)
-            print(f"{m} (finished: {len(g)}): avg {tok(avg('tokens'))} tokens, ${avg('cost'):.2f}, "
-                  f"{avg('rounds'):.1f} rounds, {avg('fixed'):.1f} fixed, {secs_short(avg('elapsed'))}")
+            untracked = sum(1 for r in g if not r["tracked"])
+            print(f"{m} (finished: {len(g)}): avg active {secs_short(avg('active_time'))}, "
+                  f"{tok(avg('tokens'))} tokens, ${avg('cost'):.2f}, {avg('rounds'):.1f} rounds, "
+                  f"{avg('fixed'):.1f} fixed · yours {secs_short(avg('human'))}, wall {secs_short(avg('total'))}"
+                  + (f" ({untracked} without turn tracking)" if untracked else ""))
 
 
 def secs_short(s):
