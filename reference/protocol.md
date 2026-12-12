@@ -12,7 +12,7 @@ A feature lives in `FEATURE=$BRAIN/features/<slug>/`. The brain always lives in 
 | Phases | Code is read/written in |
 |--------|-------------------------|
 | onboard | `MAIN_ROOT` (read-only), which must pass preflight |
-| every feature phase (spec → learn) | the feature worktree `W` (`state.md` → `worktree`), never `MAIN_ROOT` |
+| every feature phase (spec → learn) | the feature worktree `W` (`state.local.md` → `worktree`), never `MAIN_ROOT` |
 
 The worktree is created as soon as the slug is agreed, so every feature phase runs in a session inside
 `W`. Point every `Explore`/reviewer subagent at `W` explicitly (absolute path) as the code root.
@@ -67,7 +67,6 @@ phase: spec | design | plan | build | review | learn | done
 gates: { spec: pending, design: pending, plan: pending }   # pending | approved
 branch: <slug>
 base: <origin/<default> commit the worktree was created from (updated by sync before build)>
-worktree: <absolute path; set when the feature is created>
 slice: <current slice id or empty>
 review_round: 0
 max_rounds: 10
@@ -81,6 +80,18 @@ updated: <YYYY-MM-DD>
 
 Keep the front matter flat (one line per key; `gates` stays an inline map), because the dashboard parses it.
 Update `phase`, `updated` and append to `## Log` at every transition.
+
+`state.md` is shared with the team (the brain can live on a shared branch), so it holds nothing
+machine-specific. The worktree's absolute path lives in **`FEATURE/state.local.md`**, which is
+git-ignored: write it with `python3 $F local <slug> worktree=<abs path>` (`factory.py worktree`
+records it for an existing feature by itself). `factory.py` merges both files when it reads the state.
+Other machine-local files in the brain, never shared: `sessions/`, `events.jsonl`, `agents/`,
+`herdr.json`, `.usage-cache.json` (see the brain's `.gitignore`, written by `python3 $F brain gitignore`).
+
+**A feature started on another machine** (a teammate's) has no `state.local.md` here. Pick it up with
+`python3 $F worktree <slug> --reuse --branch <state.md branch>`: it checks out the feature branch
+(fetched from `origin`) as a worktree and records it locally. A session started in a worktree on the
+feature's branch is also recognised by the branch and recorded.
 
 ## Events (`FEATURE/events.jsonl`): feed the live dashboard
 

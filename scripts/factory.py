@@ -7,6 +7,8 @@
   sync <slug> [--ff]                   is the feature worktree behind origin/<default>? fast-forward if safe
   event <slug> <type> [k=v ...]        append an event to the feature's events.jsonl
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
+  local <slug> key=value ...           record machine-local feature state in state.local.md (worktree=<path>)
+  brain gitignore                      write the brain's .gitignore (machine-local files never shared)
   feature-for-cwd                      print the slug whose worktree is the current worktree
   hook                                 Claude Code hook entrypoint (JSON on stdin)
   snapshot <slug|feature_dir>          JSON view of a feature for the dashboard
@@ -81,6 +83,43 @@ def feature_dir(slug_or_dir):
     if d.is_dir() and (d / "state.md").exists():
         return d
     return Path(need_paths()["BRAIN"]) / "features" / slug_or_dir
+
+
+# ---------------------------------------------------------------- brain (shared on a branch)
+
+# Machine-local files inside the brain: sessions, dashboard events, raw agent reports, Herdr tab ids,
+# caches and `*.local.*` (state.local.md holds the worktree path). Never committed or pushed.
+LOCAL_PATTERNS = ["sessions/", "features/*/events.jsonl", "features/*/agents/", "features/*/herdr.json",
+                  "features/*/.usage-cache.json", "*.local.md", "*.local.json"]
+GITIGNORE_HEADER = "# software factory: machine-local state, never shared (managed by factory.py)\n"
+
+
+def ensure_brain_gitignore(brain):
+    """Makes sure BRAIN/.gitignore lists every local pattern (adds missing lines, keeps the rest).
+    Returns True when the file changed."""
+    f = Path(brain) / ".gitignore"
+    text = f.read_text() if f.exists() else ""
+    have = {l.strip() for l in text.splitlines()}
+    missing = [x for x in LOCAL_PATTERNS if x not in have]
+    if not missing:
+        return False
+    if not text:
+        text = GITIGNORE_HEADER
+    elif not text.endswith("\n"):
+        text += "\n"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text + "".join(x + "\n" for x in missing))
+    return True
+
+
+def cmd_brain(args):
+    sub = args[0] if args else "status"
+    p = need_paths()
+    if sub == "gitignore":
+        print(json.dumps({"gitignore": str(Path(p["BRAIN"]) / ".gitignore"),
+                          "changed": ensure_brain_gitignore(p["BRAIN"])}))
+    else:
+        sys.exit(f"unknown brain subcommand {sub}")
 
 
 def cmd_paths(args):
@@ -201,6 +240,7 @@ def cmd_worktree(args):
             out = {"branch": cur, "worktree": str(wt), "adopted": True, "location": src,
                    "base": git("merge-base", "HEAD", base_ref(main)[0], cwd=str(wt)).stdout.strip()
                    or git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip()}
+            record_worktree(p, slug, wt, out)
             print(json.dumps(out, indent=2))
             return
     else:
@@ -227,7 +267,16 @@ def cmd_worktree(args):
         if r.returncode != 0:
             sys.exit(f"error: git worktree add: {r.stderr.strip()}")
     out["base"] = git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip()
+    record_worktree(p, slug, wt, out)
     print(json.dumps(out, indent=2))
+
+
+def record_worktree(p, slug, wt, out):
+    """For an existing feature (e.g. one picked up from a teammate), record the worktree locally."""
+    fdir = Path(p["BRAIN"]) / "features" / slug
+    if (fdir / "state.md").exists():
+        write_local_state(fdir, worktree=str(wt))
+        out["recorded"] = str(fdir / "state.local.md")
 
 
 def cmd_sync(args):
@@ -303,11 +352,11 @@ def cmd_session(args):
     bind_session(p["BRAIN"], args[0], args[1], os.getcwd())
 
 
-def read_state(fdir):
-    """Parses the YAML-ish front matter of state.md (flat keys + one-line inline maps)."""
+def parse_front_matter(path):
+    """Parses YAML-ish front matter (flat keys + one-line inline maps)."""
     st = {}
     try:
-        text = (Path(fdir) / "state.md").read_text()
+        text = Path(path).read_text()
     except OSError:
         return st
     m = re.match(r"---\n(.*?)\n---", text, re.S)
@@ -324,12 +373,56 @@ def read_state(fdir):
     return st
 
 
+def read_state(fdir):
+    """state.md (shared with the team) merged with state.local.md (this machine only: the worktree
+    path). A legacy state.md that still has `worktree:` keeps working; the local file wins."""
+    st = parse_front_matter(Path(fdir) / "state.md")
+    st.update({k: v for k, v in parse_front_matter(Path(fdir) / "state.local.md").items() if v})
+    return st
+
+
+def write_local_state(fdir, **kv):
+    """Sets keys in FEATURE/state.local.md, the machine-local part of the feature state (git-ignored
+    in a shared brain)."""
+    f = Path(fdir) / "state.local.md"
+    st = parse_front_matter(f)
+    st.update({k: v for k, v in kv.items() if v is not None})
+    f.write_text("---\n" + "".join(f"{k}: {v}\n" for k, v in st.items()) + "---\n"
+                 "<!-- this machine only (git-ignored): never commit -->\n")
+    return st
+
+
+def cmd_local(args):
+    """local <slug> k=v ...   record machine-local feature state (e.g. worktree=<abs path>)."""
+    if len(args) < 2:
+        sys.exit("usage: local <slug> key=value ...")
+    fdir = feature_dir(args[0])
+    if not fdir.is_dir():
+        sys.exit(f"error: no feature at {fdir}")
+    kv = dict(a.partition("=")[::2] for a in args[1:])
+    if kv.get("worktree"):
+        kv["worktree"] = str(Path(kv["worktree"]).expanduser().resolve())
+    print(json.dumps(write_local_state(fdir, **kv)))
+
+
 def feature_for_worktree(brain, top):
+    """The feature whose worktree is `top`: by the recorded (local) worktree path, else, for a
+    feature started on another machine, by the worktree's branch (then recorded locally)."""
     top = os.path.realpath(top)
-    for sf in sorted(Path(brain, "features").glob("*/state.md")):
+    feats = sorted(Path(brain, "features").glob("*/state.md"))
+    for sf in feats:
         wt = read_state(sf.parent).get("worktree")
         if wt and os.path.realpath(wt) == top:
             return sf.parent.name
+    if os.path.realpath(Path(brain).parent) == top:
+        return None  # the main checkout is never a feature worktree
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=top).stdout.strip()
+    hits = [sf.parent for sf in feats if branch and read_state(sf.parent).get("branch") == branch]
+    if len(hits) == 1:
+        wt = read_state(hits[0]).get("worktree")
+        if not wt or not Path(wt).is_dir():
+            write_local_state(hits[0], worktree=top)
+            return hits[0].name
     return None
 
 
@@ -1943,7 +2036,8 @@ def main():
         sys.exit(__doc__)
     cmd, args = sys.argv[1], sys.argv[2:]
     fn = {"paths": cmd_paths, "preflight": cmd_preflight, "worktree": cmd_worktree,
-          "sync": cmd_sync, "event": cmd_event, "session": cmd_session,
+          "sync": cmd_sync, "event": cmd_event, "session": cmd_session, "local": cmd_local,
+          "brain": cmd_brain,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
           "transcript": cmd_transcript, "render-md": cmd_render_md, "herdr": cmd_herdr,
           "status": cmd_status, "collect": cmd_collect, "usage": cmd_usage, "cost": cmd_cost, "limits": cmd_limits}.get(cmd)

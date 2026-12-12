@@ -20,7 +20,7 @@ than ~50 commits behind `origin/<default>`, suggest `/factory:onboard refresh` (
 
 - Empty, and `IN_WORKTREE=true` → `python3 $F feature-for-cwd`. If it prints a slug, **resume** that feature.
 - `status`, or empty in the main checkout → list `BRAIN/features/*/state.md` (slug, title, phase, gates,
-  worktree, updated): several can be in flight at once. Ask which one to resume, or start a new one.
+  worktree from `state.local.md` or "not on this machine", updated): several can be in flight at once. Ask which one to resume, or start a new one.
 - Matches an existing slug → **resume**.
 - `<slug> pr` → run only the PR step of §8 for that feature (it must be in `phase: done`).
 - `#123`, or a GitHub issue URL → source is the issue.
@@ -46,8 +46,10 @@ checkout is never read or changed by a feature, so it needs no preflight (only o
    If the user wants the worktree somewhere else, or already made one themselves, pass
    `--path <dir>`: an existing worktree of this repo is adopted as is (its branch is kept).
    Mention it if `fetched` is false (offline: the base is the last fetched state).
-3. Create `FEATURE/` with `state.md` (per the protocol: `phase: spec`, `branch`, `worktree`, `base` from
-   the command's output), and empty `settled.md` and `learnings-inbox.md`. Emit `note text="worktree created"`.
+3. Create `FEATURE/` with `state.md` (per the protocol: `phase: spec`, `branch`, `base` from the
+   command's output), then record the worktree path locally with `python3 $F local <slug> worktree=<worktree>`
+   (it goes to the git-ignored `state.local.md`, never to `state.md`), and create empty `settled.md` and
+   `learnings-inbox.md`. Emit `note text="worktree created"`.
 4. Write `FEATURE/handoff.md`: the source (issue/doc/idea verbatim), and anything the user already said
    about scope, preferences or constraints. First step: "Run the spec phase."
 5. Continue in a **new session in the worktree** (don't bind this session to the feature: it stays
@@ -64,7 +66,9 @@ checkout is never read or changed by a feature, so it needs no preflight (only o
    another feature.
 
 If the user runs `/factory:feature <slug>` for an existing feature from the main checkout, don't resume
-it there: re-open its worktree session (step 5) instead.
+it there: re-open its worktree session (step 5) instead. If the feature has no worktree on this machine
+(it was started by a teammate, so `state.local.md` is missing), first run
+`python3 $F worktree <slug> --reuse --branch <branch from state.md>` to check its branch out here.
 
 ## 4. Resume in the worktree
 

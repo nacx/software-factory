@@ -6,7 +6,7 @@ argument-hint: "<slug> [+skill[:args] ...]"
 
 # Review loop
 
-Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Load `state.md`; set `W` = worktree and
+Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Load `state.md` and `state.local.md`; set `W` = worktree and
 `B` = merge-base of the feature branch with the default branch at plan time (record it in `state.md`
 as `base` the first time).
 

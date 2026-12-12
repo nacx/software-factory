@@ -31,6 +31,8 @@ branch, not a feature branch or local edits.
 
 1. If `EXCLUDE_FILE` doesn't already contain a line `.factory/`, append it. Do **not** touch `.gitignore`.
 2. Create `BRAIN/{decisions,features}` and `GLOBAL/` if missing.
+   Run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/factory.py brain gitignore`: it writes `BRAIN/.gitignore`, which
+   keeps machine-local files (sessions, events, `*.local.md`) out of the brain if it is ever shared.
 3. If `GLOBAL/learnings.md` doesn't exist, copy `templates/global-learnings.md` from this skill's directory.
 
 ## 2. Detect stacks and toolchain

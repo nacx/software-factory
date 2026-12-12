@@ -6,7 +6,7 @@ argument-hint: "<slug>"
 
 # Build loop
 
-Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Load `state.md` (worktree `W`, current `slice`)
+Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Load `state.md` (current `slice`) and `state.local.md` (worktree `W`)
 and `plan.md`. This skill orchestrates; agents do the work. Keep your own context lean: read the
 reports, not the diffs.
 

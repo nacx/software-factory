@@ -10,7 +10,7 @@ Goal: a design that **fits the existing architecture as if the original authors 
 interface-oriented, reusing what exists, extracting abstractions only where reuse is real.
 Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`, then load the brain for `design`, plus
 `FEATURE/spec.md` and `FEATURE/settled.md`. The code to investigate is the feature worktree `W`
-(`state.md` → `worktree`): give subagents its absolute path as their root.
+(`state.local.md` → `worktree`): give subagents its absolute path as their root.
 
 Emit `phase phase=design status=start`. Give every subagent a short `description` (e.g. `design: reuse hunt`).
 
