@@ -10,7 +10,7 @@ This is the only phase that writes the brain freely, and only with the human's a
 is what makes the next feature better, so promote lessons that **change future behavior**, and drop
 trivia.
 
-Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. Inputs: `learnings-inbox.md`, all
+Read `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md`. `F=${CLAUDE_PLUGIN_ROOT}/scripts/factory.py`. Inputs: `learnings-inbox.md`, all
 `review/round-*/verdict.md` and `review/summary.md`, `settled.md`, `implementation-notes.md`,
 `state.md` log, and the current brain files.
 
@@ -44,6 +44,10 @@ lesson, the target, and why. Recommend.
 
 ## 3. Write
 
+Other features, and teammates, may be promoting learnings at the same time: first pull the team's
+latest with `python3 $F brain sync -m "<slug>: before learn"`, re-read each brain file right before
+editing it, and make targeted edits.
+
 Apply the approved items in each file's format. Keep the files under their size budget (~300 lines):
 merge with existing entries, and remove anything the new lesson supersedes. Mark human-approved rules
 `<!-- confirmed -->`.
@@ -51,5 +55,7 @@ merge with existing entries, and remove anything the new lesson supersedes. Mark
 ## 4. Close
 
 Set `phase: done` and emit `phase phase=learn status=done` (this turns the dashboard's "promote
-learnings" step green; `python3 $F status <slug>` must then say the feature is done), then report what was promoted and where, plus the branch, the commits and the review
-summary. The conductor then asks whether to open a PR (feature §8). The worktree can be removed once the branch is merged with `git worktree remove <worktree>` (and `git branch -d <branch>`). Other features may be promoting learnings at the same time: re-read each brain file right before editing it and make targeted edits.
+learnings" step green; `python3 $F status <slug>` must then say the feature is done). Share what was
+promoted with `python3 $F brain sync -m "<slug>: learnings"` (protocol → Brain sync; resolve a conflict
+before reporting). Then report what was promoted and where, plus the branch, the commits and the review
+summary. The conductor then asks whether to open a PR (feature §8). The worktree can be removed once the branch is merged with `git worktree remove <worktree>` (and `git branch -d <branch>`).

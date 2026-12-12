@@ -186,6 +186,41 @@ it as running again). Reviewers and the approver are **never** continued: they n
 `python3 $F usage <slug>` prints input/cache/output tokens and the model per agent and for the
 conductor sessions (read from the transcripts); the dashboard's Agents view shows the same.
 
+## Brain sync (shared brain)
+
+The brain is shared with the team on the `factory` branch (`BRAIN` is its worktree). Syncing is the
+factory's job, never the user's: run `python3 $F brain sync -m "<slug>: <what>"` at these checkpoints:
+
+| When | Message |
+|------|---------|
+| the conductor starts or resumes a feature (feature §1) | `<slug>: resume` |
+| right after a gate is approved (spec, design, plan) | `<slug>: <phase> approved` |
+| after the learn phase writes the brain, and when the feature is done | `<slug>: learnings` / `<slug>: done` |
+| after onboarding writes the brain | `onboard` / `onboard refresh` |
+
+It commits the brain (never the machine-local files), rebases onto `origin/factory`, and pushes,
+retrying when a teammate pushed in between. It is a no-op when the brain isn't shared (`skipped`).
+Act on `sync`:
+
+- `ok`, `skipped`: say nothing.
+- `pending` with `push: offline` or `no_remote`: say nothing now; the next checkpoint pushes.
+- `pending` with `push: awaiting_confirmation` (`brain.sync: ask`): at the gate, ask the user whether to
+  push the brain (`unpushed` commits), and run `brain sync --confirmed` if they agree.
+- `conflict` (exit 3): a teammate changed the same lines. Resolve it yourself: read each file in `files`,
+  keep the intent of both sides (both lessons, both rules; for `state.md`, the newer phase), remove the
+  markers, then `brain sync --continue`. Ask the user only when the two sides contradict each other
+  (one says "use X", the other "never X"). `brain sync --abort` keeps the local commits unsynced.
+  Don't leave a conflict open: other sessions read the brain.
+- `failed` with `push: rejected` (exit 3): permissions or branch rules. Never retry with force. Tell the
+  user once, with `push_error`, that the brain commits stay local until someone with access pushes the
+  `factory` branch (`git -C <BRAIN> push origin factory`), and continue the feature.
+
+A sync never blocks the feature. `python3 $F status <slug>` shows `brain_sync` while commits are unpushed
+or the last sync failed: mention it at the next gate.
+
+The setting is `project.md` → Factory settings → `brain.sync: auto | ask | off` (default `auto`);
+`git config factory.brainSync <value>` overrides it for one person.
+
 ## Settled decisions (`FEATURE/settled.md`)
 
 Every time the human answers a question or approves a gate with a change, append the decision
@@ -208,7 +243,8 @@ The learn phase lets the human decide what gets promoted.
 A gate is: emit `gate status=waiting`, present a short summary (≤15 lines) plus the artifact path, then
 `AskUserQuestion` with **Approve**, **Request changes** (free text via Other) and, where relevant,
 **Back to <previous phase>**. Never advance past a gate without explicit approval. Record approval in
-`state.md`, any changes in `settled.md`, and emit `gate status=approved|changes`.
+`state.md`, any changes in `settled.md`, emit `gate status=approved|changes`, and on approval run the
+brain sync (`brain sync -m "<slug>: <phase> approved"`, see Brain sync).
 
 ## Evidence and honesty
 

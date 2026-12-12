@@ -15,7 +15,10 @@ conversation lean: heavy work happens in phase skills and subagents. Read
 Run `python3 $F paths`. If `BRAIN/project.md` is missing, run `python3 $F brain init`: when a teammate
 already shares the brain it is checked out in a few seconds (`action: joined`, `project_md: true`), and
 you continue. Otherwise tell the user the project needs onboarding (the first step on any project, even
-an empty one) and invoke the `factory:onboard` skill first. If `project.md` records an onboarding commit that is more
+an empty one) and invoke the `factory:onboard` skill first.
+
+When the brain exists, pull the team's latest with `python3 $F brain sync -m "<slug>: resume"` (or
+`-m "start"` before the slug is known) and handle its result as protocol → Brain sync describes. If `project.md` records an onboarding commit that is more
 than ~50 commits behind `origin/<default>`, suggest `/factory:onboard refresh` (don't force it).
 
 ## 2. Interpret the argument
@@ -141,6 +144,6 @@ The final step is to **ask** whether to open a PR. Never open one without asking
   instructions, and no `factory`, `.factory`, `spec.md`, `design.md`, `settled.md`, `verdict.md` or slug. Fix
   anything you find, then check again. Then `git -C W push -u origin <branch>` and
   `gh pr create --base <default> --head <branch> --title "<semantic title>" --body-file FEATURE/pr.md`
-  (add `--draft` for a draft). Record the PR URL in `state.md` (`pr:`) and the log, and show it.
+  (add `--draft` for a draft). Record the PR URL in `state.md` (`pr:`) and the log, run `python3 $F brain sync -m "<slug>: pr"`, and show it.
 - *Show the description first*: write `FEATURE/pr.md`, show it, apply the user's edits, then ask again.
 - *Not now*: tell the user they can run `/factory:feature <slug> pr` later. That command runs only this step.

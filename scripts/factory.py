@@ -11,6 +11,9 @@
   brain status [--no-fetch]            how the brain is stored (none|plain|worktree) and shared (branch, ahead/behind)
   brain init [--replace-local]         make the brain a worktree of the shared `factory` branch: join it, create
                                        it, or migrate a private brain onto it (exit 3: needs a decision)
+  brain sync [-m msg] [--confirmed] [--continue|--abort]
+                                       commit the brain, rebase onto origin/factory, push (retries); honors
+                                       brain.sync auto|ask|off; exit 3 = conflict or rejected push
   brain gitignore                      write the brain's .gitignore (machine-local files never shared)
   feature-for-cwd                      print the slug whose worktree is the current worktree
   hook                                 Claude Code hook entrypoint (JSON on stdin)
@@ -151,6 +154,12 @@ def brain_mode(brain, br):
         return "plain"
     top = git("rev-parse", "--show-toplevel", cwd=brain).stdout.strip()
     cur = git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=brain).stdout.strip()
+    if not cur:  # detached by a sync that stopped on a conflict: the rebase knows the branch
+        for d in ("rebase-merge", "rebase-apply"):
+            hn = Path(git("rev-parse", "--path-format=absolute", "--git-path", f"{d}/head-name",
+                          cwd=brain).stdout.strip())
+            if hn.is_file():
+                cur = hn.read_text().strip().removeprefix("refs/heads/")
     if top and os.path.realpath(top) == os.path.realpath(brain) and cur == br:
         return "worktree"
     return "other"
@@ -358,16 +367,164 @@ def brain_init(p, replace_local=False):
     return out, info
 
 
+def brain_sync_setting(p):
+    """auto | ask | off: `git config factory.brainSync` (personal) wins over project.md → brain.sync."""
+    v = git("config", "--get", "factory.brainSync", cwd=p["MAIN_ROOT"]).stdout.strip()
+    if not v:
+        try:
+            m = re.search(r"^\s*-\s*brain\.sync:\s*(\w+)", (Path(p["BRAIN"]) / "project.md").read_text(), re.M)
+            v = m.group(1) if m else ""
+        except OSError:
+            pass
+    return v if v in ("auto", "ask", "off") else "auto"
+
+
+class BrainLock:
+    """Serializes brain git operations between the sessions of one machine (parallel features share
+    the same .factory worktree)."""
+
+    def __init__(self, p, timeout=60):
+        common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=p["MAIN_ROOT"]).stdout.strip()
+        self.path, self.timeout, self.f = Path(common) / "factory-brain.lock", timeout, None
+
+    def __enter__(self):
+        import fcntl
+        import time
+        self.f = open(self.path, "a")
+        end = time.time() + self.timeout
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() > end:
+                    raise SystemExit("error: another session is syncing the brain (lock busy); retry shortly")
+                time.sleep(0.5)
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def rebase_in_progress(brain):
+    return any(Path(git("rev-parse", "--path-format=absolute", "--git-path", d, cwd=brain).stdout.strip()).exists()
+               for d in ("rebase-merge", "rebase-apply"))
+
+
+def unmerged(brain):
+    return [f for f in git("diff", "--name-only", "--diff-filter=U", cwd=brain).stdout.splitlines() if f]
+
+
+def brain_rebase(brain, br):
+    """Rebases local brain commits onto origin/<br>. Returns None, or the conflicted files (the rebase
+    is left in progress for `brain sync --continue` / `--abort`)."""
+    r = git("rebase", "--quiet", f"origin/{br}", cwd=brain)
+    if r.returncode == 0:
+        return None
+    files = unmerged(brain)
+    if not files:  # failed for another reason: don't leave it half done
+        git("rebase", "--abort", cwd=brain)
+        raise SystemExit(f"error: git rebase in the brain: {r.stderr.strip()}")
+    return files
+
+
+def brain_sync(p, message=None, confirmed=False, cont=False, abort=False):
+    """Commit → rebase onto origin → push, retried when someone pushed in between. Never blocks the
+    feature: offline and no-remote leave the commits local for the next sync."""
+    brain, main = p["BRAIN"], p["MAIN_ROOT"]
+    br = brain_branch(main)
+    mode = brain_mode(brain, br)
+    if mode != "worktree":
+        return {"sync": "skipped", "reason": f"brain is not shared (mode: {mode})"}
+    setting = brain_sync_setting(p)
+    out = {"setting": setting}
+    if setting == "off" and not confirmed:
+        return {**out, "sync": "skipped", "reason": "brain.sync is off"}
+    if rebase_in_progress(brain):
+        if abort:
+            git("rebase", "--abort", cwd=brain)
+            return {**out, "sync": "aborted", "note": "local brain commits kept; not synced"}
+        if not cont:
+            return {**out, "sync": "conflict", "files": unmerged(brain),
+                    "note": "a previous sync stopped on a conflict: resolve, then brain sync --continue"}
+        left = [f for f in unmerged(brain) if (Path(brain) / f).is_file() and
+                re.search(r"^(<<<<<<<|>>>>>>>) ", (Path(brain) / f).read_text(errors="replace"), re.M)]
+        if left:
+            return {**out, "sync": "conflict", "files": left, "note": "conflict markers remain"}
+        git("add", "-A", ".", cwd=brain)
+        r = git("-c", "core.editor=true", "rebase", "--continue", cwd=brain)
+        if r.returncode != 0:
+            files = unmerged(brain)
+            return {**out, "sync": "conflict", "files": files or [], "error": r.stderr.strip()[-300:]}
+        out["continued"] = True
+    out["commit"] = brain_commit(brain, message or "factory: update brain")
+    online, remote = fetch_brain(main, br)
+    out["online"] = online
+    for _attempt in range(3):
+        if remote:
+            files = brain_rebase(brain, br)
+            if files:
+                return {**out, "sync": "conflict", "files": files,
+                        "note": "resolve the conflicts in these brain files (keep both sides' intent), "
+                                "then brain sync --continue; or brain sync --abort"}
+            ahead = int(git("rev-list", "--count", f"origin/{br}..HEAD", cwd=brain).stdout.strip() or 0)
+        else:
+            ahead = int(git("rev-list", "--count", "HEAD", cwd=brain).stdout.strip() or 0)
+        out["unpushed"] = ahead
+        if not ahead:
+            return {**out, "sync": "ok"}
+        if not online and has_origin(main):
+            return {**out, "sync": "pending", "push": "offline"}
+        if setting == "ask" and not confirmed:
+            return {**out, "sync": "pending", "push": "awaiting_confirmation"}
+        res = brain_push(p, brain, br)
+        out.update(res)
+        if res["push"] == "ok":
+            out["unpushed"] = 0
+            return {**out, "sync": "ok"}
+        if res["push"] != "behind":
+            return {**out, "sync": "pending" if res["push"] in ("offline", "no_remote") else "failed"}
+        online, remote = fetch_brain(main, br)
+    return {**out, "sync": "failed", "push": "behind", "note": "the branch kept moving; retry"}
+
+
+def record_sync(brain, res):
+    f = Path(brain) / "sync.local.json"
+    try:
+        f.write_text(json.dumps({"ts": now(), **res}))
+    except OSError:
+        pass
+
+
+def last_sync(brain):
+    try:
+        return json.loads((Path(brain) / "sync.local.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_brain(args):
     sub = args[0] if args else "status"
     p = need_paths()
+    if sub == "sync":
+        opt = lambda k: args[args.index(k) + 1] if k in args and args.index(k) + 1 < len(args) else None
+        with BrainLock(p):
+            res = brain_sync(p, message=opt("-m"), confirmed="--confirmed" in args,
+                             cont="--continue" in args, abort="--abort" in args)
+        if res["sync"] != "skipped":
+            record_sync(p["BRAIN"], res)
+        print(json.dumps(res, indent=2))
+        sys.exit(3 if res["sync"] in ("conflict", "failed") else 0)
     if sub == "gitignore":
         print(json.dumps({"gitignore": str(Path(p["BRAIN"]) / ".gitignore"),
                           "changed": ensure_brain_gitignore(p["BRAIN"])}))
     elif sub == "status":
-        print(json.dumps(brain_info(p, fetch="--no-fetch" not in args), indent=2))
+        out = brain_info(p, fetch="--no-fetch" not in args)
+        out["sync_setting"] = brain_sync_setting(p)
+        out["last_sync"] = last_sync(p["BRAIN"])
+        print(json.dumps(out, indent=2))
     elif sub == "init":
-        out, info = brain_init(p, replace_local="--replace-local" in args)
+        with BrainLock(p):
+            out, info = brain_init(p, replace_local="--replace-local" in args)
         out["project_md"] = (Path(p["BRAIN"]) / "project.md").exists()
         out["empty_repo"] = info["empty_repo"]
         out["origin"], out["online"] = info["origin"], info["online"]
@@ -2218,6 +2375,10 @@ def compute_status(fdir):
     running = [a for a in agents if a["status"] == "running"]
     phase = st.get("phase")
     out = {"phase": phase, "running": [a["role"] for a in running], "human": human_wait(evs)}
+    ls = last_sync(Path(fdir).parent.parent)
+    if ls and (ls.get("unpushed") or ls.get("sync") in ("conflict", "failed")):
+        # Shared-brain commits not on origin yet: tell the user at the next gate (protocol → Brain sync).
+        out["brain_sync"] = {k: ls[k] for k in ("sync", "push", "unpushed", "push_error", "files", "ts") if k in ls}
     # The agent to continue with SendMessage (a retry, a small fix brief) instead of launching a new one.
     impl = [a for a in agents if a.get("id") and (a.get("type") or "").endswith("implementer")]
     if impl:

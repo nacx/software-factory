@@ -156,5 +156,8 @@ not just observations.
 
 ## 7. Report
 
+Share the brain: `python3 $F brain sync -m "onboard"` (`"onboard refresh"` in refresh mode) and handle
+the result as `${CLAUDE_PLUGIN_ROOT}/reference/protocol.md` → Brain sync describes.
+
 Show what was written (paths and line counts) and the 3–5 most important rules the factory will
 enforce, and suggest `/factory:feature` as the next step.
