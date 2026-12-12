@@ -67,13 +67,14 @@ slug: <slug>
 title: <title>
 source: <free text | gh issue URL | doc path>
 size: small | medium | large
+mode: lean | full   # set by `python3 $F mode`, never by hand (see Modes)
 phase: spec | design | plan | build | review | learn | done
 gates: { spec: pending, design: pending, plan: pending }   # pending | approved
 branch: <slug>
 base: <origin/<default> commit the worktree was created from (updated by sync before build)>
 slice: <current slice id or empty>
 review_round: 0
-max_rounds: 10
+max_rounds: <3 in lean, 10 in full: written by `python3 $F mode`>
 pr: <PR URL once opened, else empty>
 created: <YYYY-MM-DD>
 updated: <YYYY-MM-DD>
@@ -97,6 +98,35 @@ Other machine-local files in the brain, never shared: `sessions/`, `events.jsonl
 (fetched from `origin`) as a worktree and records it locally. A session started in a worktree on the
 feature's branch is also recognised by the branch and recorded.
 
+## Modes (`state.md` → `mode`)
+
+Every feature runs in one of two modes. Spec, design and plan are the same in both (human gates, the
+architecture reviewer's design critique); they differ in how build and review spend agents.
+
+| | **lean** (default) | **full** |
+|---|---|---|
+| Build | the conductor implements every slice **in its own session** (`agents/implementer.md` is its procedure), so context carries from slice to slice | a fresh `factory:implementer` per slice |
+| Acceptance tests | isolated `factory:test-writer` | same |
+| Reviewers | one fresh-context `factory:combined-reviewer`, plus a specialist (security, API, UX, UI, infra) only when `review-round` triggers it | scaled by diff size and risk (`review-round` → `reviewers`); consistency, tests and spec are one `factory:checklist-reviewer` |
+| Verdict | the combined reviewer (it merges the specialists' findings) | `factory:approver` |
+| Fixes | the conductor, in its session | an implementer in fix mode |
+| Rounds | 3 (`review.lean_max_rounds`) | 10 (`review.max_rounds`) |
+| Context pack | yes | yes |
+
+- **Choosing**: `/factory:feature <idea> --lean | --full`, else `python3 $F mode --default` (project.md →
+  `mode:`, or `git config factory.mode` for one person; default lean). Old features without `mode:` are full.
+- **Switching**: at the plan gate (**Approve in <other mode>**), or when the user asks during review for a
+  full review (`/factory:review <slug> --full`, or in words). Always through `python3 $F mode <slug>
+  <mode> --reason "..."`: it updates `mode` and `max_rounds`, logs it, and emits a `mode` event. A switch
+  during review takes effect at the next round; asked after a lean DONE, it runs one more round in full
+  mode before learn.
+- **In lean mode the conductor never dismisses a finding.** It wrote the code, so its judgment of a finding
+  is exactly the anchored one the independent reviewer exists to avoid. Every item in the fix brief is
+  fixed, or, if the conductor believes it is wrong, put to the user with `AskUserQuestion` (with its
+  evidence), and the answer is recorded in `settled.md`.
+- Every event carries the mode, and `usage`, `cost` and `compare` split tokens and time by mode, so lean
+  and full features can be compared on real numbers.
+
 ## Events (`FEATURE/events.jsonl`): feed the live dashboard
 
 Emit milestone events with `python3 $F event <slug> <type> k=v ...` (values may be JSON).
@@ -109,7 +139,8 @@ to the Agent tool (e.g. `review r2: security`, `slice 3: write manifests`): it's
 | a phase starts / ends | `phase phase=<p> status=start\|done\|back reason="..."` |
 | you are about to ask for a gate decision | `gate phase=<p> status=waiting` (then `approved` / `changes` once answered) |
 | a slice starts / finishes / deviates | `slice id=<id> status=start\|done\|failed\|deviation name="..." sha=<sha> note="..."` |
-| a review round starts | `round n=<N> status=start reviewers='["security",...]'` |
+| a review round starts | `round n=<N> status=start reviewers='["security",...]'` (the `reviewers` list `review-round` printed) |
+| lean: the conductor fixes a round's brief | `fix n=<N> status=start\|done sha=<sha>` |
 | the approver decides | `verdict n=<N> decision=DONE\|FIX\|ESCALATE` |
 | anything else notable | `note text="..."` |
 
@@ -180,10 +211,13 @@ learnings"); and went quiet while slice hand-backs piled up. The rules:
 
 ## Continuing an agent instead of launching a new one
 
-A new agent re-reads the brain, design and plan before doing anything. To retry a failed slice or to
+(Full mode. In lean mode slices and fixes are done in the conductor's session, so there is no
+implementer to continue.) A new agent re-reads the brain, design and plan before doing anything. To retry a failed slice or to
 apply a small fix brief, continue the implementer that already holds that context with `SendMessage`
 (`status` → `last_implementer` gives its id; the hooks record the continuation, and the dashboard shows
-it as running again). Reviewers and the approver are **never** continued: they need fresh context.
+it as running again). Reviewers and the approver are **never** continued into a later round: they need
+fresh context. The one exception is within a round: in lean mode, the round's combined reviewer is
+continued once to fold the specialists' reports into its verdict (it is still fresh to the code's author).
 
 `python3 $F usage <slug>` prints input/cache/output tokens and the model per agent and for the
 conductor sessions (read from the transcripts); the dashboard's Agents view shows the same.

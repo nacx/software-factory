@@ -57,8 +57,14 @@ Branch: <slug> · Worktree: (created at build)
 
 ## Gate
 
-Emit `gate phase=plan status=waiting`. Summary: number of slices, the order, any extraction slices, and the riskiest slice. Options:
-**Approve**, **Request changes**, **Back to design**. On approval, set `gates.plan: approved`
+Emit `gate phase=plan status=waiting`. Summary: number of slices, the order, any extraction slices, the
+riskiest slice, and the feature's **mode** (`state.md` → `mode`) with what it means for build and review
+(protocol → Modes). In lean mode, recommend switching to full when the plan touches authentication or
+authorization, secrets or crypto, infrastructure, public API contracts, or data migrations, and say why.
+Options: **Approve**, **Approve in <the other mode>** (switches the mode for build and review),
+**Request changes**, **Back to design** (put **Approve in full mode** first when you recommend it).
+On approval, set `gates.plan: approved`; for the mode switch, also run
+`python3 $F mode <slug> <mode> --reason "plan gate"` and add it to `settled.md`.
 The conductor then syncs the worktree with `origin/<default>` and starts the build in the same session.
 
 Slice headings must keep the exact form `## Slice <id> — <name>` and the `- ACs:` line: the dashboard parses them.

@@ -8,6 +8,9 @@
   event <slug> <type> [k=v ...]        append an event to the feature's events.jsonl
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
   local <slug> key=value ...           record machine-local feature state in state.local.md (worktree=<path>)
+  mode --default | mode <slug> [lean|full] [--reason r]
+                                       the default mode for new features, or a feature's mode; setting it
+                                       records mode + max_rounds in state.md and emits a `mode` event
   brain status [--no-fetch]            how the brain is stored (none|plain|worktree) and shared (branch, ahead/behind)
   brain init [--shared|--private]      set the brain up: join the team's brain (origin refs/factory/brain), create it, migrate a
                                        private brain onto it, or keep it private (exit 3: the user must choose)
@@ -788,6 +791,9 @@ def emit(fdir, etype, **fields):
     if not fdir.is_dir():
         return
     rec = {"ts": now(), "type": etype, **{k: v for k, v in fields.items() if v is not None}}
+    mode = parse_front_matter(fdir / "state.md").get("mode")
+    if mode in MODES and "mode" not in rec:  # every event says which mode it ran in, for comparisons
+        rec["mode"] = mode
     with open(fdir / "events.jsonl", "a") as f:
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
@@ -872,6 +878,98 @@ def cmd_local(args):
     if kv.get("worktree"):
         kv["worktree"] = str(Path(kv["worktree"]).expanduser().resolve())
     print(json.dumps(write_local_state(fdir, **kv)))
+
+
+# ---------------------------------------------------------------- mode (lean | full)
+
+MODES = ("lean", "full")
+DEFAULT_ROUNDS = {"lean": 3, "full": 10}
+
+
+def project_setting(p, key):
+    """The value of a `- key: value` line in project.md (Factory settings), comments stripped."""
+    try:
+        text = (Path(p["BRAIN"]) / "project.md").read_text()
+    except OSError:
+        return None
+    m = re.search(rf"^\s*-\s*{re.escape(key)}:\s*([^#\n]*)", text, re.M)
+    return m.group(1).strip() if m and m.group(1).strip() else None
+
+
+def default_mode(p):
+    """lean | full for new features: `git config factory.mode` (personal), else project.md → mode."""
+    v = git("config", "--get", "factory.mode", cwd=p["MAIN_ROOT"]).stdout.strip() or project_setting(p, "mode")
+    return v if v in MODES else "lean"
+
+
+def max_rounds_for(p, mode):
+    v = project_setting(p, "review.lean_max_rounds" if mode == "lean" else "review.max_rounds")
+    return int(v) if v and v.isdigit() else DEFAULT_ROUNDS[mode]
+
+
+def feature_mode(st):
+    """Features started before modes existed ran the full process."""
+    return st.get("mode") if st.get("mode") in MODES else "full"
+
+
+def set_front_matter(path, log=None, after="size", **kv):
+    """Sets keys in a state.md front matter (a new key goes after `after`), bumps `updated`, and
+    appends `log` to the end of the file (the ## Log section)."""
+    path = Path(path)
+    text = path.read_text()
+    m = re.match(r"---\n(.*?)\n---", text, re.S)
+    if not m:
+        sys.exit(f"error: {path} has no front matter")
+    lines = m.group(1).splitlines()
+    kv.setdefault("updated", datetime.now().strftime("%Y-%m-%d"))
+    for k, v in kv.items():
+        i = next((i for i, l in enumerate(lines) if re.match(rf"{re.escape(k)}\s*:", l)), None)
+        if i is not None:
+            lines[i] = f"{k}: {v}"
+            continue
+        j = next((i for i, l in enumerate(lines) if re.match(rf"{re.escape(after)}\s*:", l)), None)
+        if j is None or k == "updated":
+            lines.append(f"{k}: {v}")
+        else:
+            lines.insert(j + 1, f"{k}: {v}")
+    body = text[m.end():]
+    if log:
+        body = body.rstrip("\n") + f"\n- {datetime.now().strftime('%Y-%m-%d')} {log}\n"
+    path.write_text("---\n" + "\n".join(lines) + "\n---" + body)
+
+
+def set_mode(p, fdir, mode, reason=None):
+    st = read_state(fdir)
+    old = st.get("mode")
+    rounds = max_rounds_for(p, mode)
+    done = int(st.get("review_round") or 0)
+    if done:  # switching mid-review always leaves at least one more round
+        rounds = max(rounds, done + 1)
+    set_front_matter(fdir / "state.md", mode=mode, max_rounds=rounds,
+                     log=None if old == mode else f"{st.get('phase', 'spec')}: mode {old or 'unset'} → {mode}"
+                     + (f" ({reason})" if reason else ""))
+    if old != mode:
+        emit(fdir, "mode", mode=mode, previous=old, reason=reason)
+    return {"mode": mode, "previous": old, "max_rounds": rounds}
+
+
+def cmd_mode(args):
+    """mode --default | mode <slug> [lean|full] [--reason text]"""
+    p = need_paths()
+    if not args or args[0] == "--default":
+        print(json.dumps({"mode": default_mode(p),
+                          "max_rounds": {m: max_rounds_for(p, m) for m in MODES}}))
+        return
+    fdir = feature_dir(args[0])
+    if not (fdir / "state.md").exists():
+        sys.exit(f"error: no state.md at {fdir}")
+    reason = args[args.index("--reason") + 1] if "--reason" in args[:-1] else None
+    want = next((a for a in args[1:] if a in MODES), None)
+    if not want:
+        st = read_state(fdir)
+        print(json.dumps({"mode": feature_mode(st), "max_rounds": int(st.get("max_rounds") or 0) or None}))
+        return
+    print(json.dumps(set_mode(p, fdir, want, reason)))
 
 
 def feature_for_worktree(brain, top):
@@ -2427,7 +2525,7 @@ def compute_status(fdir):
     agents = build_agents(evs)
     running = [a for a in agents if a["status"] == "running"]
     phase = st.get("phase")
-    out = {"phase": phase, "running": [a["role"] for a in running], "human": human_wait(evs)}
+    out = {"phase": phase, "mode": feature_mode(st), "running": [a["role"] for a in running], "human": human_wait(evs)}
     ls = last_sync(Path(fdir).parent.parent)
     if ls and (ls.get("unpushed") or ls.get("sync") in ("conflict", "failed")):
         # Shared-brain commits not on origin yet: tell the user at the next gate (protocol → Brain sync).
@@ -2509,7 +2607,7 @@ def main():
         sys.exit(__doc__)
     cmd, args = sys.argv[1], sys.argv[2:]
     fn = {"paths": cmd_paths, "preflight": cmd_preflight, "worktree": cmd_worktree,
-          "sync": cmd_sync, "event": cmd_event, "session": cmd_session, "local": cmd_local,
+          "sync": cmd_sync, "event": cmd_event, "session": cmd_session, "local": cmd_local, "mode": cmd_mode,
           "brain": cmd_brain,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
           "transcript": cmd_transcript, "render-md": cmd_render_md, "herdr": cmd_herdr,

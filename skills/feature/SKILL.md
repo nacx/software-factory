@@ -1,7 +1,7 @@
 ---
 name: feature
 description: Start or resume a feature in the software factory. Creates the feature's git worktree as soon as the slug is agreed and runs the whole lifecycle (spec → design → plan → build → review → learn) in a session there, with human gates and a live Herdr dashboard when running in Herdr, so several features can progress in parallel. Use when the user wants to build a feature with the factory, passes a GitHub issue, an RFC/doc path or a free-text feature idea, or wants to resume/check status of a factory feature.
-argument-hint: "<idea | #issue | issue-url | path/to/doc.md | slug to resume | <slug> pr | status>"
+argument-hint: "<idea | #issue | issue-url | path/to/doc.md | slug to resume | <slug> pr | status> [--lean | --full]"
 ---
 
 # Feature conductor
@@ -23,8 +23,13 @@ than ~50 commits behind `origin/<default>`, suggest `/factory:onboard refresh` (
 
 ## 2. Interpret the argument
 
+First take out a `--lean` or `--full` flag, if any: it picks the feature's **mode** (protocol → Modes).
+Without one, a new feature gets the default from `python3 $F mode --default` (project.md → `mode:`,
+default **lean**). On a resumed feature, the flag switches its mode (`python3 $F mode <slug> <mode>
+--reason "requested"`), taking effect from the next phase or review round.
+
 - Empty, and `IN_WORKTREE=true` → `python3 $F feature-for-cwd`. If it prints a slug, **resume** that feature.
-- `status`, or empty in the main checkout → list `BRAIN/features/*/state.md` (slug, title, phase, gates,
+- `status`, or empty in the main checkout → list `BRAIN/features/*/state.md` (slug, title, mode, phase, gates,
   worktree from `state.local.md` or "not on this machine", updated): several can be in flight at once. Ask which one to resume, or start a new one.
 - Matches an existing slug → **resume**.
 - `<slug> pr` → run only the PR step of §8 for that feature (it must be in `phase: done`).
@@ -54,9 +59,10 @@ checkout is never read or changed by a feature, so it needs no preflight (only o
 3. Create `FEATURE/` with `state.md` (per the protocol: `phase: spec`, `branch`, `base` from the
    command's output), then record the worktree path locally with `python3 $F local <slug> worktree=<worktree>`
    (it goes to the git-ignored `state.local.md`, never to `state.md`), and create empty `settled.md` and
-   `learnings-inbox.md`. Emit `note text="worktree created"`.
-4. Write `FEATURE/handoff.md`: the source (issue/doc/idea verbatim), and anything the user already said
-   about scope, preferences or constraints. First step: "Run the spec phase."
+   `learnings-inbox.md`. Record the mode with `python3 $F mode <slug> <lean|full> --reason "<flag | default>"`
+   (it writes `mode:` and the mode's `max_rounds:` to `state.md`). Emit `note text="worktree created"`.
+4. Write `FEATURE/handoff.md`: the source (issue/doc/idea verbatim), the mode, and anything the user
+   already said about scope, preferences or constraints. First step: "Run the spec phase."
 5. Continue in a **new session in the worktree** (don't bind this session to the feature: it stays
    free to start other features):
    - If `python3 $F herdr detect` succeeds (optional integration): `python3 $F herdr open-worktree <slug>`.
@@ -79,7 +85,8 @@ it there: re-open its worktree session (step 5) instead. If the feature has no w
 
 When the conductor runs inside the feature's worktree (`IN_WORKTREE=true`, and `feature-for-cwd`
 matches the slug), read `state.md`, then `handoff.md`, run `python3 $F status <slug>` (what is really
-running, and the next action), then continue at `phase`.
+running, and the next action), then continue at `phase`. `status` → `mode` says how build and review
+run; a feature with no `mode:` predates modes and runs **full**.
 
 ## 5. Bind the session and open the dashboard
 
@@ -107,7 +114,7 @@ All phases run in the worktree session and read/write code only in the worktree 
 | design | `factory:design` | gate approved |
 | plan | `factory:plan` | gate approved → **sync the base** (§7) |
 | build | `factory:build` | all slices green and committed |
-| review | `factory:review` | approver verdict DONE, or ESCALATE handled with the user |
+| review | `factory:review` | verdict DONE (approver in full mode, the combined reviewer in lean), or ESCALATE handled with the user |
 | learn | `factory:learn` | inbox triaged |
 
 Back-transitions: if a phase reports that a previous artifact is wrong (spec ambiguity found in
