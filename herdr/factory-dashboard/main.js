@@ -281,7 +281,13 @@ export default class FactoryDashboard extends View {
     const scol = { working: c.active, blocked: c.waiting, done: c.done, idle: t.dim }[status] ?? t.dim;
     return h_flex().px(16).py(12).gap(12).items_center().border_b(1).border_color(t.border)
       .child(v_flex().flex_1().min_w(0).gap(2)
-        .child(div().text_size(15).font_semibold().text_color(t.foreground).truncate().child(st.title || st.slug || "feature"))
+        .child(h_flex().gap(8).items_center().min_w(0)
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).truncate().child(st.title || st.slug || "feature"))
+          .when(Boolean(s.mode), (el) => el.child(div().id("mode").flex_none()
+            .tooltip(s.mode === "lean"
+              ? "Lean mode: the conductor builds every slice in its session; one combined reviewer (plus triggered specialists) gives the verdict; up to " + s.max_rounds + " rounds"
+              : "Full mode: a fresh implementer per slice; reviewers scaled by diff size and risk; the approver gives the verdict; up to " + s.max_rounds + " rounds")
+            .child(this.pill(s.mode, s.mode === "lean" ? c.active : c.waiting)))))
         .child(div().text_size(11).text_color(t.dim).truncate()
           .child(`${st.slug ?? ""} · ${st.size ?? "?"} · branch ${st.branch ?? "—"}${st.worktree ? " · " + st.worktree.replace(/^.*\//, "") : ""}${s.durations?.total ? " · " + secs(s.durations.total) + (st.phase === "done" ? " total" : " so far") : ""}`)))
       .when(Boolean(status), (el) => el.child(div().id("jump").flex_none().px(10).h(26).rounded(6).border(1).border_color(scol)
@@ -415,7 +421,7 @@ export default class FactoryDashboard extends View {
               .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(rv.findings[0]?.title ?? "no findings"))))
             .when(Boolean(r.verdict), (el) => el.child(v_flex().gap(4).pt(4).border_t(1).border_color(t.border)
               .child(h_flex().gap(10).items_center()
-                .child(div().text_size(11).font_semibold().text_color(t.dim).child("APPROVER"))
+                .child(div().text_size(11).font_semibold().text_color(t.dim).child(s.mode === "lean" ? "VERDICT · COMBINED REVIEWER" : "APPROVER"))
                 .child(div().text_size(11).text_color(t.muted).child(`${r.fix.length} to fix · ${r.deferred} deferred · ${r.rejected} rejected`))
                 .child(div().flex_1())
                 .child(this.link(t, `vd-${r.n}`, "verdict ↗", (cx) => this.show(`Round ${r.n} · verdict`, r.verdict, cx)))
@@ -619,9 +625,9 @@ export default class FactoryDashboard extends View {
       ["you", "You", (n) => n.kind === "gate"],
       ["research", "Research", (n) => /^(Explore|general-purpose)$/.test(n.type ?? "")],
       ["tests", "Test writer", (n) => /test-writer/.test(n.type ?? "")],
-      ["impl", "Implementer", (n) => /implementer/.test(n.type ?? "") || /^slice-/.test(n.id)],
+      ["impl", this.snap.mode === "lean" ? "Conductor" : "Implementer", (n) => /implementer/.test(n.type ?? "") || /^(slice|fix)-/.test(n.id)],
       ["review", "Reviewers", (n) => /reviewer/.test(n.type ?? "")],
-      ["approver", "Approver", (n) => /approver/.test(n.type ?? "") || /^appr-/.test(n.id)],
+      ["approver", this.snap.mode === "lean" ? "Verdict" : "Approver", (n) => /approver/.test(n.type ?? "") || /^(appr|verd)-/.test(n.id)],
     ];
     ROLES.push(["side", "At the side", (n) => Boolean(n.side)]);
     const roleOf = (n) => (n.side ? "side" : (ROLES.find(([, , f]) => f(n)) ?? ROLES[1])[0]);
@@ -681,10 +687,14 @@ export default class FactoryDashboard extends View {
       { id: "spec", label: "Spec", sub: "you + research", x: 0, y: 0, st: ph.spec },
       { id: "design", label: "Design", sub: `critique ×${count(typ(/architecture-reviewer|api-reviewer/))}`, x: 1, y: 0, st: ph.design },
       { id: "plan", label: "Plan", sub: `${s.slices.length} slices`, x: 2, y: 0, st: ph.plan },
-      { id: "impl", label: "Implementer", sub: `${s.slices_done}/${s.slices.length} slices · ${count(typ(/implementer/))} runs`, x: 3, y: 0, st: live(typ(/implementer/)) ? "running" : ph.build, f: typ(/implementer/) },
+      s.mode === "lean"
+        ? { id: "impl", label: "Conductor", sub: `${s.slices_done}/${s.slices.length} slices · in session`, x: 3, y: 0, st: live((n) => /^(slice|fix)-/.test(n.id)) ? "running" : ph.build, f: (n) => /^(slice|fix)-/.test(n.id) }
+        : { id: "impl", label: "Implementer", sub: `${s.slices_done}/${s.slices.length} slices · ${count(typ(/implementer/))} runs`, x: 3, y: 0, st: live(typ(/implementer/)) ? "running" : ph.build, f: typ(/implementer/) },
       { id: "tests", label: "Test writer", sub: `${count(typ(/test-writer/))} run`, x: 3, y: 1, st: live(typ(/test-writer/)) ? "running" : count(typ(/test-writer/)) ? "done" : "pending", f: typ(/test-writer/) },
       { id: "rev", label: "Reviewers", sub: `${count(typ(/reviewer/)) - count(typ(/architecture-reviewer|api-reviewer/)) + (count(typ(/reviewer/)) ? 0 : 0)} runs · ${rounds} rounds`, x: 4, y: 0, st: live(typ(/reviewer/)) ? "running" : ph.review === "pending" ? "pending" : "done", f: typ(/reviewer/) },
-      { id: "appr", label: "Approver", sub: last ? `round ${last.n}: ${last.decision}` : "—", x: 5, y: 0, st: live(typ(/approver/)) ? "running" : count(typ(/approver/)) ? "done" : "pending", f: typ(/approver/) },
+      s.mode === "lean"
+        ? { id: "appr", label: "Verdict", sub: last ? `round ${last.n}: ${last.decision}` : "combined reviewer", x: 5, y: 0, st: live((n) => /^verd-/.test(n.id)) ? "running" : last ? "done" : "pending", f: (n) => /^verd-/.test(n.id) }
+        : { id: "appr", label: "Approver", sub: last ? `round ${last.n}: ${last.decision}` : "—", x: 5, y: 0, st: live(typ(/approver/)) ? "running" : count(typ(/approver/)) ? "done" : "pending", f: typ(/approver/) },
       { id: "learn", label: "Learn", sub: "you promote", x: 6, y: 0, st: ph.learn },
     ];
     const BW = 134, BH = 52, GX = 54, GY = 70, PAD = 16;

@@ -28,7 +28,9 @@
   status <slug>                        ground truth for the conductor: running agents, who is waiting on
                                        the human, review round progress and the next action (any phase)
   usage <slug>                         tokens and model per agent and for the conductor sessions
-  cost <slug>                          cost (API list prices), tokens and context, by model/phase/agent (JSON)
+  cost <slug>                          cost (API list prices), tokens and context, by model/phase/mode/agent (JSON)
+  compare [--json]                     every feature with mode, size, rounds, review outcome, tokens, cost
+                                       and time, and per-mode averages of finished features
   limits [<slug>] | limits install     account-wide usage in the current 5-hour and weekly windows, the plan
                                        usage recorded by the factory status line, and estimated limits (JSON);
                                        `install` sets up that status line
@@ -1730,7 +1732,25 @@ def build_graph(phases, agents, slices, rounds, evs, st):
         lane.update(id="build", label=f"Build · {sum(1 for x in slices if x['status'] == 'done')}/{len(slices)} slices")
         chain = []
         used = set()
-        for k, a in enumerate(b_ags):
+
+        def conductor_slice(sl):
+            # Lean mode: the conductor builds the slice in its session; its state comes from slice events.
+            s = {"done": "done", "start": "running", "failed": "running", "deviation": "waiting"}.get(sl["status"], "pending")
+            c = col(f"build-s{sl['id']}", "next" if s == "pending" else "conductor")
+            return node(c, f"slice-{sl['id']}", f"slice {sl['id']}: {sl['name'].lower()}", "agent", s,
+                        sub="next" if s == "pending" else "conductor")
+        if feature_mode(st) == "lean":
+            for sl in slices:
+                if sl["id"] == "0":
+                    chain.append((conductor_slice(sl), None))
+            for k, a in enumerate(b_ags):
+                c = col(f"build-{k}", "tests" if "test-writer" in (a.get("type") or "") else "agent")
+                chain.append((node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a), a))
+            for sl in slices:
+                if sl["id"] != "0":
+                    chain.append((conductor_slice(sl), None))
+            used = {sl["id"] for sl in slices}
+        for k, a in enumerate(b_ags if not used else []):
             c = col(f"build-{k}", "tests" if "test-writer" in (a.get("type") or "") else "implementer")
             nid = node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a)
             chain.append((nid, a))
@@ -1757,6 +1777,11 @@ def build_graph(phases, agents, slices, rounds, evs, st):
     r_ags = by_phase.get("review", [])
     n_max = max([r["n"] for r in rounds] + [(a.get("ctx") or {}).get("round", 0) for a in r_ags] + [0])
     verdicts = {r["n"]: r.get("decision") for r in rounds}
+    round_mode = {int(e.get("n") or 0): e.get("mode") for e in evs if e["type"] == "round" and e.get("status") == "start"}
+    lean_fix = {}
+    for e in evs:
+        if e["type"] == "fix":
+            lean_fix[int(e.get("n") or 0)] = e.get("status")
     for n in range(1, n_max + 1):
         ra = [a for a in r_ags if (a.get("ctx") or {}).get("round") == n]
         revs = [a for a in ra if "approver" not in (a.get("type") or "") and "implementer" not in (a.get("type") or "")
@@ -1768,9 +1793,15 @@ def build_graph(phases, agents, slices, rounds, evs, st):
         ids = [node(c, f"a{a['_i']}", _short(a), "agent", ag_status(a), a) for a in revs]
         link(prev, ids, "diff" if n == 1 else "fixes")
         c2 = col(f"r{n}-dec", "decision")
+        lean_round = (round_mode.get(n) or feature_mode(st)) == "lean"
+        comb = [a for a in revs if "combined" in (a.get("type") or "")]
         if appr:
             aid = node(c2, f"a{appr[-1]['_i']}", "approver", "agent", ag_status(appr[-1]), appr[-1],
                        sub=verdicts.get(n))
+        elif lean_round:  # the combined reviewer decides (continued for it when specialists ran)
+            vs = "done" if verdicts.get(n) else \
+                "running" if comb and comb[-1].get("resumes") and comb[-1]["status"] == "running" else "pending"
+            aid = node(c2, f"verd-{n}", "verdict", "agent", vs, sub=verdicts.get(n) or "combined reviewer")
         else:
             aid = node(c2, f"appr-{n}", "approver", "agent", "pending", sub="next")
         link(ids, aid, "findings")
@@ -1782,6 +1813,12 @@ def build_graph(phases, agents, slices, rounds, evs, st):
         for f in fix:
             c3 = col(f"r{n}-fix", "fix")
             fid = node(c3, f"a{f['_i']}", "fixer", "agent", ag_status(f), f, sub="implementer")
+            link(aid, fid, "fix brief")
+            prev = [fid]
+        if lean_round and not fix and lean_fix.get(n):
+            c3 = col(f"r{n}-fix", "fix")
+            fid = node(c3, f"fix-{n}", "fixer", "agent", "done" if lean_fix[n] == "done" else "running",
+                       sub="conductor")
             link(aid, fid, "fix brief")
             prev = [fid]
 
@@ -2029,6 +2066,21 @@ def cost_report(fdir, agents, evs):
              for e in evs if e["type"] == "phase" and e.get("phase")
              and (e.get("status") in ("start", "back") or (e.get("phase") == "learn" and e.get("status") == "done"))]
 
+    # Every event carries the feature's mode at the time (features from before modes: full).
+    mode_marks = []
+    for e in evs:
+        if e.get("mode") in MODES and (not mode_marks or mode_marks[-1][1] != e["mode"]):
+            mode_marks.append((e["ts"], e["mode"]))
+
+    def mode_at(t):
+        cur = mode_marks[0][1] if mode_marks else "full"
+        for ts, m in mode_marks:
+            if ts[:16] <= t:
+                cur = m
+            else:
+                break
+        return cur
+
     def phase_at(t):
         cur = marks[0][1] if marks else "spec"
         for ts, ph in marks:
@@ -2071,7 +2123,7 @@ def cost_report(fdir, agents, evs):
                      "model": u.get("model_label"), "unpriced": u.get("unpriced", []),
                      "ctx_phase": (a.get("ctx") or {}).get("phase"), "round": (a.get("ctx") or {}).get("round")})
 
-    total, by_model, by_phase, by_type, minutes = zero(), {}, {}, {}, {}
+    total, by_model, by_phase, by_type, by_mode, minutes = zero(), {}, {}, {}, {}, {}
     rows = []
     for e in ents:
         acc, phases, ptoks = zero(), {}, {}
@@ -2080,6 +2132,7 @@ def cost_report(fdir, agents, evs):
             add(acc, b)
             add(total, b)
             add(by_model.setdefault(b["model"], zero()), b)
+            add(by_mode.setdefault(mode_at(b["t"]), zero()), b)
             p = by_phase.setdefault(ph, {"all": zero(), "models": {}, "models_tokens": {}, "conductor": 0.0, "agents": 0.0,
                                          "conductor_tokens": 0, "agents_tokens": 0})
             add(p["all"], b)
@@ -2125,8 +2178,9 @@ def cost_report(fdir, agents, evs):
             "by_type": sorted([{"type": k, "runs": v["runs"], "models": sorted(v["models"]), **fin(v["acc"]),
                                 "avg": round(fin(v["acc"])["cost"] / v["runs"], 6) if v["runs"] else 0}
                                for k, v in by_type.items()], key=lambda r: -r["cost"]),
+            "by_mode": [{"mode": m, **fin(by_mode[m])} for m in MODES if m in by_mode],
             "agents": rows, "series": series,
-            "phase_marks": [[ts, ph] for ts, ph in marks]}
+            "phase_marks": [[ts, ph] for ts, ph in marks], "mode_marks": [[ts, m] for ts, m in mode_marks]}
 
 
 # ---------------------------------------------------------------- plan limits
@@ -2409,6 +2463,9 @@ def cmd_usage(args):
     evs = read_events(fdir)
     agents = build_agents(evs)
     tot = add_usage(fdir, agents, evs)
+    cost = cost_report(fdir, agents, evs)
+    print(f"mode: {feature_mode(read_state(fdir))}" + "".join(
+        f" · {m['mode']} {tok(m['total_tokens'])} tokens ${m['cost']:.2f}" for m in cost["by_mode"]))
     row = "{:<34} {:<10} {:>7} {:>8} {:>8} {:>7} {:>6}"
     print(row.format("agent", "model", "input", "c.write", "c.read", "output", "turns"))
     for a in agents:
@@ -2430,6 +2487,53 @@ def cmd_cost(args):
     agents = build_agents(evs)
     add_usage(fdir, agents, evs)
     print(json.dumps(cost_report(fdir, agents, evs), indent=2))
+
+
+def feature_summary(fdir):
+    """One feature's numbers for `compare`: mode(s), size, rounds, review outcome, tokens, cost, time."""
+    st = read_state(fdir)
+    evs = read_events(fdir)
+    agents = build_agents(evs)
+    add_usage(fdir, agents, evs)
+    cost = cost_report(fdir, agents, evs)
+    rounds = parse_rounds(fdir)
+    modes = [m["mode"] for m in cost["by_mode"] if m["total_tokens"]] or [feature_mode(st)]
+    return {"slug": Path(fdir).name, "mode": modes[0] if len(modes) == 1 else "+".join(modes),
+            "size": st.get("size") or "?", "phase": st.get("phase") or "?",
+            "slices": len(parse_slices(fdir)), "rounds": len(rounds),
+            "agents": len([a for a in agents if not is_side(a)]),
+            "findings": sum(sum(rv["counts"].values()) for r in rounds for rv in r["reviewers"]),
+            "fixed": sum(len(r["fix"]) for r in rounds), "rejected": sum(r["rejected"] for r in rounds),
+            "tokens": cost["total_tokens"], "cost": cost["cost"],
+            "elapsed": phase_times(evs, agents, st.get("phase", "spec"), now())["total"]}
+
+
+def cmd_compare(args):
+    """compare [--json]: every feature in the brain, with the numbers to compare lean and full."""
+    brain = Path(need_paths()["BRAIN"])
+    rows = [feature_summary(d) for d in sorted((brain / "features").glob("*"), key=lambda d: d.name)
+            if (d / "state.md").exists()]
+    if "--json" in args:
+        print(json.dumps(rows, indent=2))
+        return
+    fmt = "{:<28} {:<10} {:<6} {:<7} {:>6} {:>6} {:>8} {:>6} {:>8} {:>8} {:>9} {:>8}"
+    print(fmt.format("feature", "mode", "size", "phase", "slices", "rounds", "findings", "fixed", "rejected",
+                     "tokens", "cost", "time"))
+    for r in rows:
+        print(fmt.format(r["slug"][:28], r["mode"], r["size"], r["phase"], r["slices"], r["rounds"], r["findings"],
+                         r["fixed"], r["rejected"], tok(r["tokens"]), f"${r['cost']:.2f}", secs_short(r["elapsed"])))
+    done = [r for r in rows if r["phase"] == "done" and r["mode"] in MODES]
+    for m in MODES:
+        g = [r for r in done if r["mode"] == m]
+        if g:
+            avg = lambda k: sum(r[k] for r in g) / len(g)
+            print(f"{m} (finished: {len(g)}): avg {tok(avg('tokens'))} tokens, ${avg('cost'):.2f}, "
+                  f"{avg('rounds'):.1f} rounds, {avg('fixed'):.1f} fixed, {secs_short(avg('elapsed'))}")
+
+
+def secs_short(s):
+    s = int(s or 0)
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m"
 
 
 def cmd_snapshot(args):
@@ -2486,10 +2590,11 @@ def cmd_snapshot(args):
         nxt = f"Slice {todo[0]['id']}: {todo[0]['name']}" if todo else "Full toolchain run, then review."
     elif phase == "review":
         last = rounds[-1] if rounds else None
+        judge = "the combined reviewer's verdict" if feature_mode(st) == "lean" else "the approver"
         if last and last.get("decision") == "FIX":
             nxt = f"Fixing {len(last['fix'])} item(s) from round {last['n']}, then round {last['n'] + 1}."
         elif last and not last.get("decision"):
-            nxt = f"Round {last['n']}: reviewers, then the approver."
+            nxt = f"Round {last['n']}: reviewers, then {judge}."
         else:
             nxt = "Round 1 reviewers."
     else:
@@ -2501,7 +2606,7 @@ def cmd_snapshot(args):
                   "implementation-notes.md", "learnings-inbox.md", "review/summary.md")
                  if (Path(fdir) / n).exists()]
     print(json.dumps({
-        "feature": str(fdir), "state": st, "phases": phases, "slices": slices,
+        "feature": str(fdir), "state": st, "mode": feature_mode(st), "phases": phases, "slices": slices,
         "slices_done": len(done_slices), "rounds": rounds,
         "max_rounds": int(st.get("max_rounds") or 10), "agents": agents, "running": len(running),
         "durations": phase_times(evs, agents, phase, now()),
@@ -2915,7 +3020,7 @@ def main():
           "brain": cmd_brain,
           "feature-for-cwd": cmd_feature_for_cwd, "hook": cmd_hook, "snapshot": cmd_snapshot,
           "transcript": cmd_transcript, "render-md": cmd_render_md, "herdr": cmd_herdr,
-          "status": cmd_status, "collect": cmd_collect, "usage": cmd_usage, "cost": cmd_cost, "limits": cmd_limits}.get(cmd)
+          "status": cmd_status, "collect": cmd_collect, "usage": cmd_usage, "cost": cmd_cost, "compare": cmd_compare, "limits": cmd_limits}.get(cmd)
     if not fn:
         sys.exit(__doc__)
     fn(args)
