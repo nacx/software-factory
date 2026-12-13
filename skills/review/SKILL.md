@@ -1,6 +1,6 @@
 ---
 name: review
-description: Software factory review loop. Builds a shared context pack per round and runs fresh-context reviewers on a feature's diff. Lean mode, one combined reviewer plus risk-triggered specialists that returns the verdict itself, up to 3 rounds. Full mode, a reviewer set scaled by diff size and risk (checklist, practices, architecture, security, plus API/UX/UI/infra when relevant), an approver that decides DONE / FIX / ESCALATE, up to 10 rounds. Normally invoked by factory:feature. Accepts --full and extra review skills to inject, e.g. "+code-review:medium".
+description: Software factory review loop. Builds a shared context pack per round and runs fresh-context reviewers on a feature's diff. Lean mode, one combined reviewer plus risk-triggered specialists that returns the verdict itself, up to 5 rounds. Full mode, a reviewer set scaled by diff size and risk (checklist, practices, architecture, security, plus API/UX/UI/infra when relevant), an approver that decides DONE / FIX / ESCALATE, up to 10 rounds. Normally invoked by factory:feature. Accepts --full and extra review skills to inject, e.g. "+code-review:medium".
 argument-hint: "<slug> [--full] [+skill[:args] ...]"
 ---
 

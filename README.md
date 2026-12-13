@@ -123,7 +123,7 @@ how many agents build and review the code.
 | Build | the feature's session implements every slice itself | a fresh implementer agent per slice |
 | Acceptance tests | an isolated test-writer agent | same |
 | Review | one combined reviewer, plus security / API / UX / UI / infra specialists when the diff calls for them; it also gives the verdict | reviewers scaled by diff size and risk (checklist, practices, architecture, security, specialists) and an approver |
-| Rounds | up to 3 | up to 10 |
+| Rounds | up to 5 | up to 10 |
 
 Both modes give every round's reviewers one shared context pack (the diff, changed files, callers, the
 relevant brain), so reviewers don't each re-explore the code.

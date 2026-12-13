@@ -888,7 +888,7 @@ def cmd_local(args):
 # ---------------------------------------------------------------- mode (lean | full)
 
 MODES = ("lean", "full")
-DEFAULT_ROUNDS = {"lean": 3, "full": 10}
+DEFAULT_ROUNDS = {"lean": 5, "full": 10}
 
 
 def project_setting(p, key):

@@ -36,7 +36,7 @@
 
 - mode: lean   # lean | full: how features build and review by default (/factory:feature --lean | --full per feature)
 - review.max_rounds: 10   # full mode
-- review.lean_max_rounds: 3
+- review.lean_max_rounds: 5
 - review.extra_skills: []   # e.g. ["code-review:medium"]
 - pr.credit_line: default   # default | off | <custom line>: footer line crediting the factory in PRs
 - brain.sync: auto   # auto | ask | off: push the shared brain at checkpoints (git config factory.brainSync overrides)

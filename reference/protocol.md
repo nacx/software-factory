@@ -74,7 +74,7 @@ branch: <slug>
 base: <origin/<default> commit the worktree was created from (updated by sync before build)>
 slice: <current slice id or empty>
 review_round: 0
-max_rounds: <3 in lean, 10 in full: written by `python3 $F mode`>
+max_rounds: <5 in lean, 10 in full: written by `python3 $F mode`>
 pr: <PR URL once opened, else empty>
 created: <YYYY-MM-DD>
 updated: <YYYY-MM-DD>
@@ -110,7 +110,7 @@ architecture reviewer's design critique); they differ in how build and review sp
 | Reviewers | one fresh-context `factory:combined-reviewer`, plus a specialist (security, API, UX, UI, infra) only when `review-round` triggers it | scaled by diff size and risk (`review-round` → `reviewers`); consistency, tests and spec are one `factory:checklist-reviewer` |
 | Verdict | the combined reviewer (it merges the specialists' findings) | `factory:approver` |
 | Fixes | the conductor, in its session | an implementer in fix mode |
-| Rounds | 3 (`review.lean_max_rounds`) | 10 (`review.max_rounds`) |
+| Rounds | 5 (`review.lean_max_rounds`) | 10 (`review.max_rounds`) |
 | Context pack | yes | yes |
 
 - **Choosing**: `/factory:feature <idea> --lean | --full`, else `python3 $F mode --default` (project.md →
