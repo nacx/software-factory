@@ -40,6 +40,7 @@
   herdr detect | install-mod | dashboard <slug> | open-worktree <slug>   (optional; no-ops outside Herdr)
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -784,11 +785,24 @@ def cmd_sync(args):
 
 # ---------------------------------------------------------------- events
 
-def parse_value(v):
+# Values that are identifiers or prose, kept as the strings they were given. A
+# short git sha can look like a number: 56472895 would become an int, and
+# 4e399919 parses as 4 * 10^399919, which overflows to Infinity and writes a
+# token no JSON reader accepts (the dashboard failed on it).
+STRING_KEYS = {"sha", "base", "branch", "name", "note", "text", "reason", "description", "decision"}
+
+
+def parse_value(v, key=None):
+    if key in STRING_KEYS:
+        return v
     try:
-        return json.loads(v)
+        out = json.loads(v)
     except (ValueError, TypeError):
         return v
+    # Only finite numbers are numbers: NaN and Infinity are not JSON.
+    if isinstance(out, float) and not math.isfinite(out):
+        return v
+    return out
 
 
 def emit(fdir, etype, **fields):
@@ -800,7 +814,9 @@ def emit(fdir, etype, **fields):
     if mode in MODES and "mode" not in rec:  # every event says which mode it ran in, for comparisons
         rec["mode"] = mode
     with open(fdir / "events.jsonl", "a") as f:
-        f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        # allow_nan=False: a non-finite number reaching here (from a caller other
+        # than cmd_event) fails loudly instead of corrupting the log.
+        f.write(json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n")
 
 
 def cmd_event(args):
@@ -812,7 +828,7 @@ def cmd_event(args):
     fields = {}
     for kv in args[2:]:
         k, _, v = kv.partition("=")
-        fields[k] = parse_value(v)
+        fields[k] = parse_value(v, k)
     emit(fdir, args[1], **fields)
 
 
@@ -1881,19 +1897,31 @@ def build_graph(phases, agents, slices, rounds, evs, st):
         link(ids, aid, "findings")
         prev = [aid]
         v = verdicts.get(n)
+        # What the fix follows: the verdict, or after an escalation the human's
+        # answer to it, so the chain reads verdict → You → fix instead of an edge
+        # from the verdict skipping over (and drawn through) the You column.
+        fix_from = aid
         if v == "ESCALATE":
-            hid = node(c2, f"esc-{n}", "You", "gate", "waiting", sub="escalation")
+            # A column of its own, after the decision: in the decision's column the
+            # verdict → You edge is a same-column "backwards" arc, which the renderer
+            # draws from one node's bottom to the other's, straight through You.
+            # Answered once the round's fix has started or a later round exists.
+            answered = bool(fix) or bool(lean_round and lean_fix.get(n)) or any(k > n for k in verdicts)
+            ce = col(f"r{n}-esc", "you")
+            hid = node(ce, f"esc-{n}", "You", "gate", "done" if answered else "waiting", sub="escalation")
             link(aid, hid, "questions")
+            fix_from = hid
+            prev = [hid]  # with no fix, the next round follows the answer, not the verdict
         for f in fix:
             c3 = col(f"r{n}-fix", "fix")
             fid = node(c3, f"a{f['_i']}", "fixer", "agent", ag_status(f), f, sub="implementer")
-            link(aid, fid, "fix brief")
+            link(fix_from, fid, "answers" if fix_from != aid else "fix brief")
             prev = [fid]
         if lean_round and not fix and lean_fix.get(n):
             c3 = col(f"r{n}-fix", "fix")
             fid = node(c3, f"fix-{n}", "fixer", "agent", "done" if lean_fix[n] == "done" else "running",
                        sub="conductor")
-            link(aid, fid, "fix brief")
+            link(fix_from, fid, "answers" if fix_from != aid else "fix brief")
             prev = [fid]
 
     # learn
