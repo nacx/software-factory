@@ -22,7 +22,7 @@ declared with `buf.validate` (protovalidate). Generated code is never hand-edite
 - Tests: how handlers are tested (in-process gRPC server, bufconn, connect test server), contract/golden tests of the OpenAPI output.
 
 ## Default toolchain
-`buf format -d --exit-code` · `buf lint` · `buf breaking --against '.git#branch=<default>'` (or the BSR/CI
+`buf format -d --exit-code` · `buf lint` · `buf breaking --against '.git#branch=<target>'` (or the BSR/CI
 reference) · `buf generate` then `git diff --exit-code` on generated output if it's committed.
 
 ## Design checklist (used by the design phase)

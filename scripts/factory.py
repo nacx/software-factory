@@ -3,8 +3,10 @@
 
   paths [brain|global|all]             storage locations (brain is shared by all worktrees)
   preflight [--ff]                     main checkout: on default branch, clean, up to date with origin (onboarding)
-  worktree <slug> [--branch b] [--path dir] [--reuse]  create (or adopt) the feature worktree from origin/<default>
-  sync <slug> [--ff]                   is the feature worktree behind origin/<default>? fast-forward if safe
+  worktree <slug> [--branch b] [--target t] [--path dir] [--reuse]
+                                       create (or adopt) the feature worktree from origin/<target>; the target
+                                       is --target, else `git config factory.targetBranch`, else the default branch
+  sync <slug> [--ff]                   is the feature worktree behind origin/<target>? fast-forward if safe
   event <slug> <type> [k=v ...]        append an event to the feature's events.jsonl
   session <slug> <session_id>          bind a Claude session (and its Herdr terminal) to a feature
   local <slug> key=value ...           record machine-local feature state in state.local.md (worktree=<path>)
@@ -622,7 +624,7 @@ def default_branch(main):
 
 def cmd_preflight(args):
     """Checks the MAIN checkout, which onboarding analyzes. Features don't need it: they
-    branch from origin/<default> in their own worktree. Exit 0 = ok, 3 = problems (see JSON)."""
+    branch from origin/<target> in their own worktree. Exit 0 = ok, 3 = problems (see JSON)."""
     p = need_paths()
     main = p["MAIN_ROOT"]
     out = {"main_root": main, "problems": []}
@@ -684,24 +686,51 @@ def worktree_base(main):
     return Path(main).parent, "default (next to the main checkout)"
 
 
-def base_ref(main):
-    """origin/<default> after a fetch; the local default branch (or HEAD) without a remote."""
+def target_branch(main, explicit=None):
+    """The branch a feature is cut from and merges back into, and where that choice came from. First
+    match wins: `--target`, `git config factory.targetBranch` (e.g. a clone dedicated to an
+    integration branch), else None, meaning the default branch. A feature records its target in
+    state.md when it starts, so sync, review and the PR keep using it if the config changes later."""
+    if explicit:
+        return explicit, "--target"
+    cfg = git("config", "--get", "factory.targetBranch", cwd=main).stdout.strip()
+    if cfg:
+        return cfg, "git config factory.targetBranch"
+    return None, "default branch"
+
+
+def base_ref(main, target=None):
+    """origin/<target> after a fetch (target None = the default branch); without a remote, the local
+    target branch, or for no target the local default branch (or HEAD). Returns (ref, branch, fetched)."""
     if git("remote", "get-url", "origin", cwd=main).returncode == 0:
         fetched = git("fetch", "--quiet", "origin", cwd=main).returncode == 0
-        db = default_branch(main)
-        if db:
-            return f"origin/{db}", db, fetched
+        br = target or default_branch(main)
+        if br:
+            return f"origin/{br}", br, fetched
+    if target:  # no remote: the local branch, which missing_target reports when it doesn't exist
+        return target, target, False
     for b in ("main", "master"):
         if git("rev-parse", "--verify", "--quiet", f"refs/heads/{b}", cwd=main).returncode == 0:
             return b, b, False
     return "HEAD", None, False
 
 
+def missing_target(cwd, ref, target):
+    """A message when an explicit target has no ref to branch from or compare against, else None."""
+    if target and not ref_exists(cwd, ref):
+        return (f"target branch '{target}' not found ({ref} does not exist): push it, fetch, or pick "
+                f"another target")
+    return None
+
+
 def cmd_worktree(args):
-    """Creates the feature worktree as soon as the slug is known, branched from origin/<default>
+    """Creates the feature worktree as soon as the slug is known, branched from origin/<target>
     rather than the main checkout's HEAD: features run in parallel and the main checkout can be in
     any state. Plain `git worktree`, no aliases needed.
       --branch <b>   branch name (default: the slug)
+      --target <t>   branch to cut from and open the PR against (default: `git config
+                     factory.targetBranch`, else the default branch); record the output's `target`
+                     in state.md
       --path <dir>   put it there instead of <base>/<repo>-<branch>; if <dir> is already a worktree
                      of this repo (one you made yourself), adopt it as is
       --reuse        the branch/worktree already exists: use it"""
@@ -709,14 +738,19 @@ def cmd_worktree(args):
     main, slug = p["MAIN_ROOT"], args[0]
     opt = lambda k: args[args.index(k) + 1] if k in args and args.index(k) + 1 < len(args) else None
     branch = opt("--branch") or slug
+    target, target_src = target_branch(main, opt("--target"))
     listed = git("worktree", "list", "--porcelain", cwd=main).stdout
     known = {os.path.realpath(l[9:]) for l in listed.splitlines() if l.startswith("worktree ")}
     if opt("--path"):
         wt, src = Path(opt("--path")).expanduser().resolve(), "--path"
         if os.path.realpath(wt) in known and os.path.realpath(wt) != os.path.realpath(main):
             cur = git("rev-parse", "--abbrev-ref", "HEAD", cwd=str(wt)).stdout.strip()
+            ref, db, _fetched = base_ref(main, target)
+            if missing_target(main, ref, target):
+                sys.exit(f"error: {missing_target(main, ref, target)}")
             out = {"branch": cur, "worktree": str(wt), "adopted": True, "location": src,
-                   "base": git("merge-base", "HEAD", base_ref(main)[0], cwd=str(wt)).stdout.strip()
+                   "target": db, "target_source": target_src,
+                   "base": git("merge-base", "HEAD", ref, cwd=str(wt)).stdout.strip()
                    or git("rev-parse", "HEAD", cwd=str(wt)).stdout.strip()}
             record_worktree(p, slug, wt, out)
             print(json.dumps(out, indent=2))
@@ -724,9 +758,12 @@ def cmd_worktree(args):
     else:
         root, src = worktree_base(main)
         wt = root / f"{p['REPO']}-{branch}"
-    ref, db, fetched = base_ref(main)
+    ref, db, fetched = base_ref(main, target)
+    if missing_target(main, ref, target):
+        sys.exit(f"error: {missing_target(main, ref, target)}")
     out = {"branch": branch, "worktree": str(wt), "location": src, "base_ref": ref,
-           "default_branch": db, "fetched": fetched}
+           "target": db, "target_source": target_src, "default_branch": default_branch(main) or db,
+           "fetched": fetched}
     wt_exists = os.path.realpath(wt) in known or wt.exists()
     br_exists = git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=main).returncode == 0
     if wt_exists or br_exists:
@@ -758,18 +795,27 @@ def record_worktree(p, slug, wt, out):
 
 
 def cmd_sync(args):
-    """Before build: the worktree branch was cut when the feature started and origin may have
-    moved during spec/design/plan. Fast-forwards only when the branch has no commits of its own
-    and the worktree is clean. Exit 0 = up to date (or fast-forwarded), 3 = behind (see JSON)."""
+    """Before build: the worktree branch was cut when the feature started and origin/<target> may
+    have moved during spec/design/plan. Fast-forwards only when the branch has no commits of its own
+    and the worktree is clean. Exit 0 = up to date (or fast-forwarded), 3 = behind or the target
+    branch is gone (see JSON)."""
     fdir = feature_dir(args[0])
-    wt = read_state(fdir).get("worktree")
+    st = read_state(fdir)
+    wt = st.get("worktree")
     if not wt or not Path(wt).is_dir():
         sys.exit("error: state.md has no existing worktree")
-    ref, _db, fetched = base_ref(wt)
+    target = st.get("target") or None
+    ref, db, fetched = base_ref(wt, target)
+    gone = missing_target(wt, ref, target)
+    if gone:
+        # e.g. an integration branch merged and deleted while the feature was in flight
+        print(json.dumps({"worktree": wt, "target": target, "base_ref": ref, "fetched": fetched,
+                          "target_missing": True, "problem": gone}, indent=2))
+        sys.exit(3)
     r = git("rev-list", "--left-right", "--count", f"HEAD...{ref}", cwd=wt)
     ahead, behind = (int(x) for x in r.stdout.split()) if r.returncode == 0 else (0, 0)
     dirty = [l for l in git("status", "--porcelain", cwd=wt).stdout.splitlines() if l.strip()]
-    out = {"worktree": wt, "base_ref": ref, "fetched": fetched, "ahead": ahead, "behind": behind,
+    out = {"worktree": wt, "target": db, "base_ref": ref, "fetched": fetched, "ahead": ahead, "behind": behind,
            "dirty": len(dirty), "can_ff": behind > 0 and ahead == 0 and not dirty}
     if "--ff" in args and out["can_ff"]:
         m = git("merge", "--ff-only", ref, cwd=wt)
@@ -1386,7 +1432,8 @@ def cmd_review_round(args):
         max([0] + [x for x in done if (rdir / f"round-{x}" / "verdict.md").exists()]) + 1
     mode = feature_mode(st)
     head = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
-    base = st.get("base") or git("merge-base", "HEAD", base_ref(p["MAIN_ROOT"])[0], cwd=wt).stdout.strip()
+    base = st.get("base") or git("merge-base", "HEAD", base_ref(p["MAIN_ROOT"], st.get("target") or None)[0],
+                                 cwd=wt).stdout.strip()
     prev = {}
     try:
         prev = json.loads((rdir / f"round-{n - 1}" / "round.json").read_text()) if n > 1 else {}
@@ -3008,7 +3055,7 @@ def compute_status(fdir):
     agents = build_agents(evs)
     running = [a for a in agents if a["status"] == "running"]
     phase = st.get("phase")
-    out = {"phase": phase, "mode": feature_mode(st), "running": [a["role"] for a in running], "human": human_wait(evs)}
+    out = {"phase": phase, "mode": feature_mode(st), "target": st.get("target") or None, "running": [a["role"] for a in running], "human": human_wait(evs)}
     ls = last_sync(Path(fdir).parent.parent)
     if ls and (ls.get("unpushed") or ls.get("sync") in ("conflict", "failed")):
         # Shared-brain commits not on origin yet: tell the user at the next gate (protocol → Brain sync).

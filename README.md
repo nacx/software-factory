@@ -140,7 +140,7 @@ waited on you): `python3 <plugin>/scripts/factory.py compare`.
 
 ## Worktrees
 
-Each feature gets its own git worktree, branched from `origin/<default>`, as soon as its slug is agreed,
+Each feature gets its own git worktree, branched from `origin/<target>`, as soon as its slug is agreed,
 and every phase runs in a session there, so you can run several features in parallel. The factory
 creates it with plain `git worktree add`; no aliases or extra tools. It goes in
 `<base>/<repo>-<branch>`, where `<base>` is the first of:
@@ -152,6 +152,20 @@ creates it with plain `git worktree add`; no aliases or extra tools. It goes in
 To place a feature's worktree yourself, or use one you already created, tell the factory the path when
 it asks for the slug (it runs `factory.py worktree <slug> --path <dir>`, adopting an existing worktree
 of the repo as is). When the feature is merged, remove it with `git worktree remove <path>`.
+
+### Target branch
+
+By default a feature is cut from the default branch and its PR targets it. To develop against an
+integration branch instead (say `mobile`, collecting a larger effort before it reaches `main`), ask
+for it when the feature starts (the factory runs `factory.py worktree <slug> --target mobile`), or
+set it once per clone:
+
+```sh
+git config factory.targetBranch mobile
+```
+
+The target is recorded in the feature's `state.md`, and the sync before build, the review diff and
+the PR all use it. The brain keeps describing the default branch, so onboard from a checkout of it.
 
 Then open the feature's session: the factory prints `cd <worktree> && claude "/factory:feature <slug>"`
 (in Herdr it does this for you). Any `claude` session started in a feature worktree is recognised and

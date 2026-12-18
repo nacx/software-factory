@@ -1,6 +1,6 @@
 {
   "name": "factory",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Software factory: spec → design → plan → build → review → learn, honoring each project's established architecture and accumulating learnings across features.",
   "author": {
     "name": "nacx"

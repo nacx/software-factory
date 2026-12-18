@@ -47,17 +47,23 @@ checkout is never read or changed by a feature, so it needs no preflight (only o
 
 1. Propose a short kebab-case slug (≤ 4 words) and title, and confirm them with the user. Don't start
    the spec interview yet: it happens in the worktree session.
-2. `python3 $F worktree <slug>` (add `--branch <b>` if the user wants another branch name). It fetches
-   and runs plain `git worktree add` (no aliases needed) to create `<base>/<REPO>-<branch>` on a new
-   branch cut from `origin/<default>`, so the main checkout's branch and dirty state don't matter.
+2. `python3 $F worktree <slug>` (add `--branch <b>` if the user wants another branch name, and
+   `--target <t>` if the feature should be cut from and merge into a branch other than the default,
+   such as an integration branch). It fetches and runs plain `git worktree add` (no aliases needed) to
+   create `<base>/<REPO>-<branch>` on a new branch cut from `origin/<target>`, so the main checkout's
+   branch and dirty state don't matter. `<target>` is `--target`, else `git config
+   factory.targetBranch`, else the default branch; the output's `target` and `target_source` say
+   which. When the target isn't the default branch, tell the user (e.g. "cut from `origin/mobile`; the
+   PR will target `mobile`"). An unknown target exits with an error: ask the user to push it or pick
+   another.
    `<base>` is `FACTORY_WORKTREE_BASE`, else `git config factory.worktreeBase`, else the main
    checkout's parent directory; the output's `location` says which. Exit 3 means the branch or
    worktree already exists: ask whether to reuse it (`--reuse`) or pick another slug.
    If the user wants the worktree somewhere else, or already made one themselves, pass
    `--path <dir>`: an existing worktree of this repo is adopted as is (its branch is kept).
    Mention it if `fetched` is false (offline: the base is the last fetched state).
-3. Create `FEATURE/` with `state.md` (per the protocol: `phase: spec`, `branch`, `base` from the
-   command's output), then record the worktree path locally with `python3 $F local <slug> worktree=<worktree>`
+3. Create `FEATURE/` with `state.md` (per the protocol: `phase: spec`, `branch`, `target`, `base` from
+   the command's output), then record the worktree path locally with `python3 $F local <slug> worktree=<worktree>`
    (it goes to the git-ignored `state.local.md`, never to `state.md`), and create empty `settled.md` and
    `learnings-inbox.md`. Record the mode with `python3 $F mode <slug> <lean|full> --reason "<flag | default>"`
    (it writes `mode:` and the mode's `max_rounds:` to `state.md`). Emit `note text="worktree created"`.
@@ -125,8 +131,8 @@ being explored includes the slices built so far.
 
 ## 7. Sync the base (after the plan gate, before build)
 
-The branch was cut when the feature started, and `origin/<default>` may have moved during
-spec/design/plan. Nothing is committed on the branch before build, so it can still fast-forward:
+The branch was cut when the feature started, and `origin/<target>` (the `target` in `state.md`, the
+default branch when it's empty) may have moved during spec/design/plan. Nothing is committed on the branch before build, so it can still fast-forward:
 
 1. `python3 $F sync <slug>`. Exit 0: up to date.
 2. Exit 3 with `can_ff: true`: run `python3 $F sync <slug> --ff`, record the new `base` in `state.md`,
@@ -134,6 +140,9 @@ spec/design/plan. Nothing is committed on the branch before build, so it can sti
    tell the user and ask whether the design still holds before building.
 3. Exit 3 with `can_ff: false` (the worktree is dirty or has commits): show it and ask the user. Never
    rebase, reset or stash on their behalf.
+4. Exit 3 with `target_missing: true` (e.g. the integration branch was merged and deleted): show the
+   `problem` and ask whether to retarget. To retarget, set `target` in `state.md` to the new branch
+   (empty for the default), log it, add it to `settled.md`, and run `sync` again.
 
 Then set `phase: build` and continue with the build skill in this same session.
 
@@ -150,7 +159,8 @@ The final step is to **ask** whether to open a PR. Never open one without asking
   around it stay out. Before publishing, check that `pr.md` contains nothing from the source table or the
   instructions, and no `factory`, `.factory`, `spec.md`, `design.md`, `settled.md`, `verdict.md` or slug
   outside the footer's credit line. Fix anything you find, then check again. Then `git -C W push -u origin <branch>` and
-  `gh pr create --base <default> --head <branch> --title "<semantic title>" --body-file FEATURE/pr.md`
-  (add `--draft` for a draft). Record the PR URL in `state.md` (`pr:`) and the log, run `python3 $F brain sync -m "<slug>: pr"`, and show it.
+  `gh pr create --base <target> --head <branch> --title "<semantic title>" --body-file FEATURE/pr.md`
+  (add `--draft` for a draft; `<target>` is `state.md`'s `target`, or the default branch when it's
+  empty). Record the PR URL in `state.md` (`pr:`) and the log, run `python3 $F brain sync -m "<slug>: pr"`, and show it.
 - *Show the description first*: write `FEATURE/pr.md`, show it, apply the user's edits, then ask again.
 - *Not now*: tell the user they can run `/factory:feature <slug> pr` later. That command runs only this step.

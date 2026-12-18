@@ -65,6 +65,6 @@ Options: **Approve**, **Approve in <the other mode>** (switches the mode for bui
 **Request changes**, **Back to design** (put **Approve in full mode** first when you recommend it).
 On approval, set `gates.plan: approved`; for the mode switch, also run
 `python3 $F mode <slug> <mode> --reason "plan gate"` and add it to `settled.md`.
-The conductor then syncs the worktree with `origin/<default>` and starts the build in the same session.
+The conductor then syncs the worktree with `origin/<target>` and starts the build in the same session.
 
 Slice headings must keep the exact form `## Slice <id> — <name>` and the `- ACs:` line: the dashboard parses them.
