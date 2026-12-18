@@ -30,8 +30,9 @@ and re-read a brain file right before editing it, with small targeted edits rath
 ## Preflight (main checkout freshness, onboarding only)
 
 Onboarding analyzes the main checkout, so it must be on the default branch, clean, and up to date with
-`origin`. Features don't need this: `factory.py worktree` branches from `origin/<default>` after a
-fetch, whatever state the main checkout is in.
+`origin`. Features don't need this: `factory.py worktree` branches from `origin/<target>` after a
+fetch, whatever state the main checkout is in. The brain always describes the default branch, even
+for features that target another branch.
 Run `python3 $F preflight` (it fetches first). Exit 0 means OK. Exit 3 prints the problems as JSON:
 
 - If **only "behind"** is reported and `can_ff` is true, offer to fast-forward (`python3 $F preflight --ff`).
@@ -41,8 +42,15 @@ Run `python3 $F preflight` (it fetches first). Exit 0 means OK. Exit 3 prints th
 - Never stash, switch branches or reset on the user's behalf.
 
 The feature equivalent is `python3 $F sync <slug> [--ff]`, run after the plan gate: it checks whether
-the worktree branch is behind `origin/<default>` and fast-forwards it when that's safe (no commits of
+the worktree branch is behind `origin/<target>` and fast-forwards it when that's safe (no commits of
 its own yet, clean).
+
+**Target branch.** A feature is cut from, synced with, reviewed against and merged into its `target`:
+`factory.py worktree --target <t>`, else `git config factory.targetBranch` (a per-clone default, e.g.
+in a clone used for an integration branch), else the default branch. It is recorded in `state.md`
+when the worktree is created, so a later config change doesn't move a feature in flight. Wherever
+the skills say `<target>`, read `state.md`'s `target`, or the default branch when it's empty (features
+started before targets existed).
 
 ## Loading the brain (what each phase reads)
 
@@ -71,7 +79,8 @@ mode: lean | full   # set by `python3 $F mode`, never by hand (see Modes)
 phase: spec | design | plan | build | review | learn | done
 gates: { spec: pending, design: pending, plan: pending }   # pending | approved
 branch: <slug>
-base: <origin/<default> commit the worktree was created from (updated by sync before build)>
+target: <branch the feature is cut from and its PR targets: the worktree command's `target`>
+base: <origin/<target> commit the worktree was created from (updated by sync before build)>
 slice: <current slice id or empty>
 review_round: 0
 max_rounds: <5 in lean, 10 in full: written by `python3 $F mode`>
