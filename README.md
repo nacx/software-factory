@@ -195,9 +195,11 @@ it between **$ Cost** (API list prices; on a subscription, read it as API-equiva
 ### Plan limits (optional)
 
 On a Claude subscription (Pro, Max, Ultra or Team), the Cost view can also show how close you are to your
-**5-hour and weekly limits**, and what fills them: usage in the current windows across every local Claude
-Code session (not just the feature), split by project, agent type and model, with your estimated limit
-and the Pro, Max and Ultra levels drawn as lines.
+**5-hour and weekly limits**, and what fills them. Each window leads with the share of the limit this
+feature used (its share of the window's usage times the percentage Claude Code reports), next to the
+account-wide percentage. Below it, usage in the current window across every local Claude Code session,
+split by project, agent type and model, with your estimated limit and the Pro, Max and Ultra levels drawn
+as lines.
 
 Claude Code only passes the limit percentages to a [status line](https://code.claude.com/docs/en/statusline)
 script, so this needs the factory's status line. It shows `5h 23% (resets 18:40) · week 41% (resets Sat

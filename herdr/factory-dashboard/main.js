@@ -995,16 +995,27 @@ export default class FactoryDashboard extends View {
         }));
     };
     const neutral = () => alpha(t.muted, "aa");
+    // Headline: the share of this window's limit that this feature used. Its share of the local
+    // usage, scaled by the percentage Claude Code reported for the whole account (or, without a
+    // live reading, its usage over the estimated limit).
+    const featV = feat?.[metric] ?? 0;
+    const featPct = w.pct != null && used > 0 ? (w.pct * featV) / used : mine ? (100 * featV) / mine : null;
+    const fpct = (v) => (v == null ? "–" : v > 0 && v < 10 ? `${v.toFixed(1)}%` : `${Math.round(v)}%`);
+    const hot = w.pct != null && w.pct >= 80 ? this.colors(t).fail : t.foreground;
+    const gauge = w.pct != null && div().h(6).w_full().rounded(3).bg(alpha(t.border, "88")).relative()
+      .child(div().absolute().left(0).top(0).h(6).rounded(3).bg(alpha(hot, "55")).w(`${Math.max(1, Math.min(100, Math.round(w.pct)))}%`))
+      .child(div().absolute().left(0).top(0).h(6).rounded(3).bg(t.accent).w(`${Math.max(1, Math.min(100, Math.round(featPct ?? 0)))}%`));
     return v_flex().id(`lw-${key}`).w_full().min_w(0).gap(8)
       .child(h_flex().gap(10).items_end()
         .child(div().text_size(13).font_semibold().text_color(t.foreground).child(name))
-        .child(div().text_size(22).font_semibold().text_color(w.pct >= 80 ? (this.colors(t).fail) : t.foreground).child(w.pct != null ? `${Math.round(w.pct)}%` : "–"))
-        .child(div().pb(3).text_size(11).text_color(t.dim).child(w.live
-          ? `used · resets in ${secs((Date.parse(w.end) - now) / 1000)}`
-          : key === "five_hour" ? "rolling last 5 hours (no reading yet)" : "rolling last 7 days (no reading yet)")))
-      .when(w.pct != null, (el) => el.child(this.gauge(t, w.pct / 100, w.pct >= 80 ? this.colors(t).fail : t.foreground)))
+        .child(div().text_size(22).font_semibold().text_color(t.accent).child(fpct(featPct)))
+        .child(div().pb(3).text_size(11).text_color(t.dim).child(
+          `of the limit used by this feature${w.pct != null ? ` · account ${Math.round(w.pct)}%` : ""} · ${w.live
+            ? `resets in ${secs((Date.parse(w.end) - now) / 1000)}`
+            : key === "five_hour" ? "rolling last 5 hours (no reading yet)" : "rolling last 7 days (no reading yet)"}`)))
+      .when(Boolean(gauge), (el) => el.child(gauge))
       .child(div().text_size(11).text_color(t.muted).child(
-        `${fmt(used)} used${mine ? ` of ~${fmt(mine)} (est.)` : ""} · this feature ${fmt(feat?.[metric] ?? 0)} (${pct((feat?.[metric] ?? 0) / (used || 1))})`))
+        `this feature ${fmt(featV)} (${pct(featV / (used || 1))} of the window's usage) · account ${fmt(used)}${mine ? ` of ~${fmt(mine)} (est.)` : ""}`))
       .child(div().id(`lw-${key}-plot`).relative().w(W).h(H).children(els))
       .child(h_flex().gap(14).flex_wrap().items_start()
         .child(list(`lp-${key}`, "By project", w.groups.project, neutral))
